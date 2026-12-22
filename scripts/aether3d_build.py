@@ -1113,6 +1113,8 @@ def render_pipeline(
     diag_mode: str = "hybrid",
     spp: Optional[int] = None,
     size: Optional[int] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
     hero_out: Optional[str] = None,
     turnaround_out: Optional[str] = None,
     json_out: Optional[str] = None,
@@ -1641,6 +1643,15 @@ def run_doctor():
     report["checks"]["Pillow"] = pkg_version(Image, "Pillow")
     report["checks"]["manifold3d"] = pkg_version(_m3d, "manifold3d")
     report["checks"]["trimesh"] = pkg_version(_trimesh, "trimesh")
+    def opt_pkg(name: str):
+        try:
+            mod = __import__(name)
+            return pkg_version(mod, name)
+        except Exception:
+            return {"ok": False, "version": None}
+    report["checks"]["networkx_optional_3mf"] = opt_pkg("networkx")
+    report["checks"]["lxml_optional_3mf"] = opt_pkg("lxml")
+    report["checks"]["ffmpeg_optional_video"] = ver_cmd(shutil.which("ffmpeg"), "-version")
     report["checks"]["rt_binary_cached"] = {"ok": os.path.exists(RT_BIN), "path": RT_BIN}
     report["checks"]["cloth_binary_cached"] = {"ok": os.path.exists(CLOTH_BIN), "path": CLOTH_BIN}
     report["checks"]["blender_optional"] = ver_cmd(find_blender())
@@ -1658,6 +1669,12 @@ def run_doctor():
     report["tier1_render_ready"] = core_ok
     report["tier1_render_and_cloth_ready"] = core_ok
     report["tier1_cad_ready"] = cad_ok
+    report["tier1_3mf_ready"] = (
+        cad_ok
+        and report["checks"]["networkx_optional_3mf"]["ok"]
+        and report["checks"]["lxml_optional_3mf"]["ok"]
+    )
+    report["tier1_video_ready"] = core_ok and report["checks"]["ffmpeg_optional_video"]["ok"]
     report["tier2_blender_ready"] = core_ok and report["checks"]["blender_optional"]["ok"]
     print(json.dumps(report, indent=2))
     sys.exit(0 if cad_ok else 1)
@@ -1675,6 +1692,8 @@ def _add_render_flags(p: argparse.ArgumentParser):
     p.add_argument("--diag-mode", choices=["hybrid", "normals", "partid", "wire"], default="hybrid")
     p.add_argument("--spp", type=int, default=None)
     p.add_argument("--size", type=int, default=None)
+    p.add_argument("--width", type=int, default=None, help="Hero output width in px (up to 3840)")
+    p.add_argument("--height", type=int, default=None, help="Hero output height in px (up to 2160)")
     p.add_argument("--hero-out", default=None, help="Optional clean standalone hero PNG output")
     p.add_argument("--turnaround-out", default=None, help="Optional 4-angle turnaround PNG output")
     p.add_argument("--json-out", default=None, help="Write Spatial Truth & QA JSON report")
@@ -1682,6 +1701,519 @@ def _add_render_flags(p: argparse.ArgumentParser):
     p.add_argument("--engine", choices=["cycles", "eevee", "workbench"], default="cycles")
     p.add_argument("--fail-on-qa", action="store_true", help="Exit non-zero if any E_* QA gate fails")
 
+
+def _simulate_cloth_cpp(spec: Dict[str, Any], spec_path: str, out_input_path: str, stats_path: str) -> Dict[str, Any]:
+    """Run C++17 XPBD cloth simulator and emit cloth GLB or .scene.json preserving full collider PBR/glass."""
+    cloth_bin = ensure_cloth_sim()
+    with tempfile.TemporaryDirectory(prefix="blend_it_cloth_anim_") as td:
+        clth_out = os.path.join(td, "cloth.clth")
+        cmd = [
+            cloth_bin, "--out", clth_out, "--stats-out", stats_path,
+            "--preset", str(spec.get("preset", "cotton")),
+            "--width", str(spec.get("width_m", 0.26)),
+            "--depth", str(spec.get("depth_m", spec.get("width_m", 0.26))),
+            "--nx", str(spec.get("nx", spec.get("subdivisions", 34))),
+            "--ny", str(spec.get("ny", spec.get("subdivisions", 34))),
+            "--plane", str(spec.get("plane", "xz")),
+            "--pin", str(spec.get("pin", "none")),
+            "--steps", str(spec.get("steps", 110)),
+            "--substeps", str(spec.get("substeps", 8)),
+            "--thickness", str(spec.get("thickness_m", 0.0025)),
+            "--self-collide", "1" if spec.get("self_collision", True) else "0",
+        ]
+        if "wind" in spec:
+            w = spec["wind"]
+            cmd += ["--wind", f"{w[0]},{w[1]},{w[2]}"]
+        c_glb = spec.get("collider_glb")
+        if c_glb:
+            if not os.path.isabs(c_glb):
+                c_glb = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(spec_path)), c_glb))
+            c_scene = parse_glb_scene(c_glb)
+            c_bin = os.path.join(td, "collider.a3dm")
+            write_a3dm_v2(c_scene, c_bin)
+            cmd += ["--collider", c_bin]
+            if c_scene["parts"]:
+                all_min = np.min([p["bbox_min"] for p in c_scene["parts"]], axis=0)
+                all_max = np.max([p["bbox_max"] for p in c_scene["parts"]], axis=0)
+                cmd += [
+                    "--center", f"{float(spec.get('center_x', 0.5 * (all_min[0] + all_max[0])))},{float(spec.get('center_z', 0.5 * (all_min[2] + all_max[2])))}",
+                    "--height", str(float(spec.get("height_m", all_max[1] + 0.025))),
+                    "--floor-y", str(float(all_min[1])),
+                ]
+        else:
+            cmd += ["--height", str(spec.get("height_m", 0.16))]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Tier 1 cloth_sim failed:\n{res.stderr}")
+        c_pos, c_nrm, c_uvs, c_tri = _read_clth_v1(clth_out)
+        fmat = dict(FABRIC_VISUAL_PRESETS.get(spec.get("preset", "cotton"), FABRIC_VISUAL_PRESETS["cotton"]))
+        if isinstance(spec.get("material"), dict):
+            fmat.update(spec["material"])
+        fmat["doubleSided"] = True
+        cloth_glb = out_input_path if not c_glb else out_input_path.replace(".scene.json", "_cloth.glb")
+        _export_meshes_to_glb(
+            [{"name": spec.get("name", "draped_cloth"), "pos": c_pos, "nrm": c_nrm, "uvs": c_uvs, "tri": c_tri, "material": fmat}],
+            cloth_glb,
+        )
+        if c_glb:
+            scene_manifest = {
+                "assets": [
+                    {"name": "collider", "path": c_glb, "translate": [0.0, 0.0, 0.0], "snap_to_floor": False},
+                    {"name": spec.get("name", "draped_cloth"), "path": cloth_glb, "translate": [0.0, 0.0, 0.0], "snap_to_floor": False},
+                ]
+            }
+            with open(out_input_path, "w", encoding="utf-8") as sf:
+                json.dump(scene_manifest, sf)
+        with open(stats_path, "r", encoding="utf-8") as sf:
+            return json.load(sf)
+
+
+def _load_font(size_px: int, bold: bool = False):
+    from PIL import ImageFont
+    candidates = (
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]
+        if bold else
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+    )
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size_px)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _render_title_card_png(out_png: str, width: int, height: int, kicker: str, title: str, subtitle: str, bullets: Optional[List[str]] = None):
+    from PIL import Image, ImageDraw
+    # Subtle dark radial vignette studio card
+    y, x = np.ogrid[:height, :width]
+    cx, cy = width * 0.5, height * 0.48
+    dist = np.sqrt(((x - cx) / (width * 0.65)) ** 2 + ((y - cy) / (height * 0.65)) ** 2)
+    v = np.clip(1.0 - 0.55 * dist, 0.25, 1.0)
+    rgb = np.zeros((height, width, 3), dtype=np.uint8)
+    rgb[:, :, 0] = np.clip(14 * v + 4, 0, 255).astype(np.uint8)
+    rgb[:, :, 1] = np.clip(16 * v + 5, 0, 255).astype(np.uint8)
+    rgb[:, :, 2] = np.clip(22 * v + 7, 0, 255).astype(np.uint8)
+    img = Image.fromarray(rgb, "RGB")
+    dr = ImageDraw.Draw(img)
+    s = height / 1080.0
+    f_kick = _load_font(max(14, int(24 * s)), bold=True)
+    f_title = _load_font(max(24, int(68 * s)), bold=True)
+    f_sub = _load_font(max(16, int(30 * s)), bold=False)
+    f_bul = _load_font(max(14, int(24 * s)), bold=False)
+
+    cy_pos = int(height * (0.34 if bullets else 0.40))
+    if kicker:
+        bb = dr.textbbox((0, 0), kicker, font=f_kick)
+        dr.text(((width - (bb[2] - bb[0])) // 2, cy_pos - int(58 * s)), kicker, fill=(80, 220, 155), font=f_kick)
+    if title:
+        bb = dr.textbbox((0, 0), title, font=f_title)
+        dr.text(((width - (bb[2] - bb[0])) // 2, cy_pos), title, fill=(244, 246, 250), font=f_title)
+    # Thin accent rule
+    rw = int(140 * s)
+    ry = cy_pos + int(94 * s)
+    dr.rectangle([width // 2 - rw // 2, ry, width // 2 + rw // 2, ry + max(2, int(3 * s))], fill=(218, 174, 82))
+    if subtitle:
+        bb = dr.textbbox((0, 0), subtitle, font=f_sub)
+        dr.text(((width - (bb[2] - bb[0])) // 2, ry + int(28 * s)), subtitle, fill=(176, 184, 198), font=f_sub)
+    if bullets:
+        by = ry + int(96 * s)
+        for line in bullets:
+            bb = dr.textbbox((0, 0), line, font=f_bul)
+            dr.text(((width - (bb[2] - bb[0])) // 2, by), line, fill=(205, 212, 224), font=f_bul)
+            by += int(42 * s)
+    img.save(out_png)
+
+
+def _burn_lower_third_png(in_png: str, out_png: str, title: str, subtitle: str, badge: str = ""):
+    from PIL import Image, ImageDraw
+    img = Image.open(in_png).convert("RGBA")
+    w, h = img.size
+    ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(ov)
+    s = h / 1080.0
+    pad_x, pad_y = int(48 * s), int(40 * s)
+    bar_w, bar_h = int(5 * s), int(76 * s)
+    y0 = h - pad_y - bar_h
+    # Translucent dark glass pill behind lower-third
+    pill_w = min(w - 2 * pad_x, int(780 * s))
+    dr.rounded_rectangle([pad_x - int(18 * s), y0 - int(14 * s), pad_x + pill_w, h - pad_y + int(14 * s)],
+                         radius=int(12 * s), fill=(10, 12, 16, 165))
+    dr.rectangle([pad_x, y0, pad_x + max(3, bar_w), y0 + bar_h], fill=(218, 174, 82, 255))
+    f_t = _load_font(max(14, int(32 * s)), bold=True)
+    f_s = _load_font(max(12, int(21 * s)), bold=False)
+    dr.text((pad_x + int(22 * s), y0 + int(2 * s)), title, fill=(245, 247, 250, 255), font=f_t)
+    if subtitle:
+        dr.text((pad_x + int(22 * s), y0 + int(44 * s)), subtitle, fill=(185, 194, 208, 240), font=f_s)
+    if badge:
+        f_b = _load_font(max(11, int(18 * s)), bold=True)
+        bb = dr.textbbox((0, 0), badge, font=f_b)
+        bw = (bb[2] - bb[0]) + int(28 * s)
+        bh = (bb[3] - bb[1]) + int(16 * s)
+        bx0 = w - pad_x - bw
+        by0 = pad_y
+        dr.rounded_rectangle([bx0, by0, bx0 + bw, by0 + bh], radius=int(8 * s), fill=(12, 15, 20, 175))
+        dr.text((bx0 + int(14 * s), by0 + int(6 * s)), badge, fill=(92, 232, 162, 255), font=f_b)
+    Image.alpha_composite(img, ov).convert("RGB").save(out_png)
+
+
+def _gen_ambient_wav(out_wav: str, duration_s: float, sr: int = 44100):
+    """Synthesize a clean, warm, copyright-free studio ambient pad (D minor 9th slow swell)."""
+    import wave
+    n = int(duration_s * sr)
+    t = np.linspace(0.0, duration_s, n, endpoint=False, dtype=np.float64)
+    # Warm harmonic chord: D2, A2, F3, A3, C4, E4 with slow breathing LFOs
+    freqs = [(73.42, 0.24, 0.08), (110.00, 0.20, 0.11), (174.61, 0.15, 0.14),
+             (220.00, 0.12, 0.17), (261.63, 0.08, 0.21), (329.63, 0.06, 0.25)]
+    sig = np.zeros(n, dtype=np.float64)
+    for f, amp, lfo in freqs:
+        env = 0.65 + 0.35 * np.sin(2.0 * math.pi * lfo * t)
+        sig += amp * env * np.sin(2.0 * math.pi * f * t)
+    # Soft fade-in (2.0s) and fade-out (2.5s)
+    fi = min(n, int(2.0 * sr))
+    fo = min(n, int(2.5 * sr))
+    sig[:fi] *= np.linspace(0.0, 1.0, fi)
+    sig[-fo:] *= np.linspace(1.0, 0.0, fo)
+    sig = np.clip(sig * 0.28, -0.95, 0.95)
+    pcm = (sig * 32767.0).astype(np.int16)
+    with wave.open(out_wav, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+
+def _render_shot_clip(
+    inp: str, out_mp4: str, frames: int, fps: int, width: Optional[int], height: Optional[int], size: Optional[int],
+    spp: Optional[int], preset: str, lighting: str, hdr: Optional[str], dof: float,
+    az_start: float, az_end: float, el_start: float, el_end: float, focal_start: float, focal_end: float,
+    clip_axis: Optional[str] = None, clip_start: float = 0.06, clip_end: float = 0.0,
+    clip_t0: float = 0.25, clip_t1: float = 0.80, clip_plane: Optional[str] = None,
+    reverse: bool = False, interp_fps: Optional[int] = None, upscale: Optional[str] = None,
+    crf: int = 18, title: str = "", subtitle: str = "", badge: str = "",
+    keep_keyframes: Optional[str] = None,
+) -> Dict[str, Any]:
+    import inspect
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("`ffmpeg` not found on PATH; required for MP4 encoding.")
+    inp = os.path.abspath(inp)
+    out_mp4 = os.path.abspath(out_mp4)
+    os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
+    n_frames = max(2, int(frames))
+    fps = max(1, int(fps))
+    ext = os.path.splitext(inp)[1].lower()
+    is_py = inp.endswith(".blendit.py") or ext == ".py"
+    is_cloth = inp.endswith(".cloth.json")
+
+    tmp_root = tempfile.mkdtemp(prefix="blend_it_anim_")
+    frames_dir = os.path.join(tmp_root, "frames")
+    os.makedirs(frames_dir, exist_ok=True)
+
+    build_fn = None
+    takes_t = False
+    static_glb = inp
+    if is_py:
+        import importlib.util
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import cad_kernel
+        spec = importlib.util.spec_from_file_location("_blendit_anim_mod", inp)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        build_fn = getattr(mod, "build", None)
+        if not callable(build_fn):
+            raise RuntimeError(f"Script {inp} must define `def build(cad):` or `def build(cad, t):`.")
+        sig = inspect.signature(build_fn)
+        takes_t = len(sig.parameters) >= 2
+        if not takes_t:
+            cad = cad_kernel.BlendItCAD()
+            build_fn(cad)
+            static_glb = os.path.join(tmp_root, "static.glb")
+            cad.export_glb(static_glb)
+
+    cloth_spec = None
+    if is_cloth:
+        with open(inp, "r", encoding="utf-8") as cf:
+            cloth_spec = json.load(cf)
+
+    t0_all = time.perf_counter()
+    for i in range(n_frames):
+        u = i / float(n_frames - 1)
+        t_sim = (1.0 - u) if reverse else u
+        az = az_start + (az_end - az_start) * u
+        el = el_start + (el_end - el_start) * u
+        focal = focal_start + (focal_end - focal_start) * u
+        cam_str = f"{az:.3f},{el:.3f}"
+
+        clip_str = clip_plane
+        if clip_axis:
+            if u < clip_t0:
+                clip_val = clip_start
+            elif u > clip_t1:
+                clip_val = clip_end
+            else:
+                cu = (u - clip_t0) / max(1e-6, clip_t1 - clip_t0)
+                cu = cu * cu * (3.0 - 2.0 * cu)
+                clip_val = clip_start + (clip_end - clip_start) * cu
+            clip_str = f"{clip_axis}={clip_val:.5f}"
+
+        frame_input = static_glb
+        if is_py and takes_t:
+            cad = cad_kernel.BlendItCAD()
+            build_fn(cad, t_sim)
+            frame_input = os.path.join(tmp_root, f"geom_{i:04d}.glb")
+            cad.export_glb(frame_input)
+        elif is_cloth:
+            fspec = dict(cloth_spec)
+            total_steps = int(cloth_spec.get("steps", 80))
+            fspec["steps"] = max(1, int(round(total_steps * t_sim)))
+            if "collider_glb" in fspec and not os.path.isabs(fspec["collider_glb"]):
+                fspec["collider_glb"] = os.path.normpath(os.path.join(os.path.dirname(inp), fspec["collider_glb"]))
+            fspec_path = os.path.join(tmp_root, f"cloth_{i:04d}.cloth.json")
+            with open(fspec_path, "w", encoding="utf-8") as ff:
+                json.dump(fspec, ff)
+            frame_input = os.path.join(tmp_root, f"cloth_{i:04d}.scene.json" if fspec.get("collider_glb") else f"cloth_{i:04d}.glb")
+            _simulate_cloth_cpp(fspec, fspec_path, frame_input, os.path.join(tmp_root, f"cloth_{i:04d}_stats.json"))
+
+        out_png = os.path.join(frames_dir, f"frame_{i:04d}.png")
+        render_pipeline(
+            input_path=frame_input, out_png=out_png, mode="hero", preset=preset,
+            lighting=lighting, hdr=hdr, camera=cam_str, focal=focal, dof=dof,
+            clip_plane=clip_str, spp=spp, size=size, width=width, height=height,
+            backend="cpp", fail_on_qa=False,
+        )
+
+    # Build ffmpeg filter graph (optional optical-flow interpolation + Lanczos upscale + unsharp)
+    vfilters: List[str] = []
+    out_fps = fps
+    if interp_fps and interp_fps > fps:
+        vfilters.append(f"minterpolate=fps={interp_fps}:mi_mode=blend")
+        out_fps = interp_fps
+    if upscale:
+        uw, uh = (int(v) for v in upscale.lower().split("x", 1))
+        vfilters.append(f"scale={uw}:{uh}:flags=lanczos")
+        vfilters.append("unsharp=5:5:0.45:3:3:0.0")
+    vfilters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+
+    raw_mp4 = os.path.join(tmp_root, "raw_shot.mp4") if (title or badge) else out_mp4
+    cmd = [
+        ffmpeg_bin, "-y", "-framerate", str(fps),
+        "-i", os.path.join(frames_dir, "frame_%04d.png"),
+        "-vf", ",".join(vfilters),
+        "-r", str(out_fps),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
+        "-movflags", "+faststart", raw_mp4,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg encoding failed: {res.stderr[-600:]}")
+
+    # Optional crisp Pillow lower-third overlay composited as transparent PNG via ffmpeg
+    if title or badge:
+        # Determine output resolution
+        if upscale:
+            ow, oh = (int(v) for v in upscale.lower().split("x", 1))
+        else:
+            from PIL import Image
+            with Image.open(os.path.join(frames_dir, "frame_0000.png")) as im0:
+                ow, oh = im0.size
+        ov_png = os.path.join(tmp_root, "hud.png")
+        from PIL import Image
+        Image.new("RGBA", (ow, oh), (0, 0, 0, 0)).save(ov_png)
+        # Render overlay directly onto transparent RGBA
+        blank_rgb = os.path.join(tmp_root, "blank_hud.png")
+        from PIL import ImageDraw
+        ov = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(ov)
+        s = oh / 1080.0
+        pad_x, pad_y = int(48 * s), int(40 * s)
+        bar_w, bar_h = max(3, int(5 * s)), int(76 * s)
+        y0 = oh - pad_y - bar_h
+        if title:
+            pill_w = min(ow - 2 * pad_x, int(820 * s))
+            dr.rounded_rectangle([pad_x - int(18 * s), y0 - int(14 * s), pad_x + pill_w, oh - pad_y + int(14 * s)],
+                                 radius=int(12 * s), fill=(10, 12, 16, 175))
+            dr.rectangle([pad_x, y0, pad_x + bar_w, y0 + bar_h], fill=(218, 174, 82, 255))
+            dr.text((pad_x + int(22 * s), y0 + int(2 * s)), title, fill=(245, 247, 250, 255), font=_load_font(max(14, int(32 * s)), bold=True))
+            if subtitle:
+                dr.text((pad_x + int(22 * s), y0 + int(44 * s)), subtitle, fill=(185, 194, 208, 240), font=_load_font(max(12, int(21 * s)), bold=False))
+        if badge:
+            f_b = _load_font(max(11, int(18 * s)), bold=True)
+            bb = dr.textbbox((0, 0), badge, font=f_b)
+            bw = (bb[2] - bb[0]) + int(28 * s)
+            bh = (bb[3] - bb[1]) + int(16 * s)
+            bx0, by0 = ow - pad_x - bw, pad_y
+            dr.rounded_rectangle([bx0, by0, bx0 + bw, by0 + bh], radius=int(8 * s), fill=(12, 15, 20, 185))
+            dr.text((bx0 + int(14 * s), by0 + int(6 * s)), badge, fill=(92, 232, 162, 255), font=f_b)
+        ov.save(ov_png)
+        cmd_ov = [
+            ffmpeg_bin, "-y", "-i", raw_mp4, "-i", ov_png,
+            "-filter_complex", "[0:v][1:v]overlay=0:0:format=auto",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
+            "-movflags", "+faststart", out_mp4,
+        ]
+        res2 = subprocess.run(cmd_ov, capture_output=True, text=True)
+        if res2.returncode != 0:
+            raise RuntimeError(f"ffmpeg HUD overlay failed: {res2.stderr[-600:]}")
+
+    if keep_keyframes:
+        os.makedirs(keep_keyframes, exist_ok=True)
+        for idx in sorted({0, n_frames // 3, (2 * n_frames) // 3, n_frames - 1}):
+            shutil.copy2(os.path.join(frames_dir, f"frame_{idx:04d}.png"),
+                         os.path.join(keep_keyframes, f"kf_{idx:04d}.png"))
+
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    return {
+        "out_mp4": out_mp4,
+        "bytes": os.path.getsize(out_mp4),
+        "frames_rendered": n_frames,
+        "source_fps": fps,
+        "output_fps": out_fps,
+        "duration_s": round(n_frames / float(fps), 2),
+        "elapsed_s": round(time.perf_counter() - t0_all, 2),
+    }
+
+
+def run_animate(args):
+    res = _render_shot_clip(
+        inp=args.input, out_mp4=args.out_mp4, frames=args.frames, fps=args.fps,
+        width=args.width, height=args.height, size=args.size, spp=args.spp,
+        preset=args.preset, lighting=args.lighting, hdr=args.hdr, dof=args.dof,
+        az_start=args.az_start, az_end=args.az_end, el_start=args.el_start, el_end=args.el_end,
+        focal_start=args.focal_start, focal_end=args.focal_end,
+        clip_axis=args.clip_axis, clip_start=args.clip_start, clip_end=args.clip_end,
+        clip_t0=args.clip_t0, clip_t1=args.clip_t1, clip_plane=args.clip_plane,
+        reverse=args.reverse, interp_fps=args.interp_fps, upscale=args.upscale,
+        crf=args.crf, title=args.title or "", subtitle=args.subtitle or "", badge=args.badge or "",
+        keep_keyframes=args.keep_keyframes,
+    )
+    print(json.dumps(res, indent=2))
+
+
+def run_reel(args):
+    """Multi-shot 1080p/4K storyboard composer with crossfades, title cards, HUD overlays & ambient audio."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("`ffmpeg` not found on PATH; required for `reel`.")
+    with open(args.storyboard, "r", encoding="utf-8") as f:
+        sb = json.load(f)
+    base_dir = os.path.dirname(os.path.abspath(args.storyboard))
+    out_mp4 = os.path.abspath(args.out_mp4)
+    os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
+
+    out_w = int(sb.get("output_width", 1920))
+    out_h = int(sb.get("output_height", 1080))
+    out_fps = int(sb.get("output_fps", 24))
+    xfade_s = float(sb.get("crossfade_s", 0.6))
+    crf = int(sb.get("crf", 18))
+
+    t0 = time.perf_counter()
+    tmp_root = tempfile.mkdtemp(prefix="blend_it_reel_")
+    shot_clips: List[Tuple[str, float]] = []
+
+    for idx, sh in enumerate(sb.get("shots", [])):
+        clip_mp4 = os.path.join(tmp_root, f"shot_{idx:02d}.mp4")
+        stype = sh.get("type", "render")
+        if stype == "title_card":
+            dur = float(sh.get("duration_s", 3.5))
+            card_png = os.path.join(tmp_root, f"card_{idx:02d}.png")
+            _render_title_card_png(
+                card_png, out_w, out_h,
+                kicker=sh.get("kicker", ""), title=sh.get("title", ""),
+                subtitle=sh.get("subtitle", ""), bullets=sh.get("bullets"),
+            )
+            cmd = [
+                ffmpeg_bin, "-y", "-loop", "1", "-t", f"{dur:.3f}", "-i", card_png,
+                "-r", str(out_fps), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
+                clip_mp4,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"Title card ffmpeg failed: {res.stderr[-400:]}")
+            shot_clips.append((clip_mp4, dur))
+        else:
+            inp = sh["input"]
+            if not os.path.isabs(inp):
+                inp = os.path.normpath(os.path.join(base_dir, inp))
+            frames = int(sh.get("frames", 28))
+            src_fps = int(sh.get("source_fps", 6))
+            info = _render_shot_clip(
+                inp=inp, out_mp4=clip_mp4, frames=frames, fps=src_fps,
+                width=sh.get("render_width", sb.get("render_width", 854)),
+                height=sh.get("render_height", sb.get("render_height", 480)),
+                size=None, spp=int(sh.get("spp", sb.get("spp", 10))),
+                preset=sh.get("preset", "studio"), lighting=sh.get("lighting", "studio_dark"),
+                hdr=sh.get("hdr"), dof=float(sh.get("dof", 0.0)),
+                az_start=float(sh.get("az_start", 20.0)), az_end=float(sh.get("az_end", 120.0)),
+                el_start=float(sh.get("el_start", 22.0)), el_end=float(sh.get("el_end", 28.0)),
+                focal_start=float(sh.get("focal_start", 50.0)), focal_end=float(sh.get("focal_end", 50.0)),
+                clip_axis=sh.get("clip_axis"), clip_start=float(sh.get("clip_start", 0.06)),
+                clip_end=float(sh.get("clip_end", 0.0)), clip_t0=float(sh.get("clip_t0", 0.20)),
+                clip_t1=float(sh.get("clip_t1", 0.85)), clip_plane=sh.get("clip_plane"),
+                reverse=bool(sh.get("reverse", False)), interp_fps=out_fps,
+                upscale=f"{out_w}x{out_h}", crf=crf,
+                title=sh.get("title", ""), subtitle=sh.get("subtitle", ""), badge=sh.get("badge", ""),
+                keep_keyframes=sh.get("keep_keyframes"),
+            )
+            shot_clips.append((clip_mp4, info["duration_s"]))
+
+    if not shot_clips:
+        raise RuntimeError("Storyboard has no shots.")
+
+    # Stitch with smooth xfade crossfades
+    stitched_mp4 = os.path.join(tmp_root, "stitched.mp4")
+    if len(shot_clips) == 1:
+        shutil.copy2(shot_clips[0][0], stitched_mp4)
+        total_dur = shot_clips[0][1]
+    else:
+        cmd = [ffmpeg_bin, "-y"]
+        for cp, _ in shot_clips:
+            cmd += ["-i", cp]
+        fc_parts = []
+        # Normalize timebases
+        for i in range(len(shot_clips)):
+            fc_parts.append(f"[{i}:v]fps={out_fps},settb=AVTB,format=yuv420p[v{i}]")
+        cur_label = "[v0]"
+        cur_dur = shot_clips[0][1]
+        for i in range(1, len(shot_clips)):
+            off = max(0.0, cur_dur - xfade_s)
+            nxt = f"[xf{i}]" if i < len(shot_clips) - 1 else "[vout]"
+            fc_parts.append(f"{cur_label}[v{i}]xfade=transition=fade:duration={xfade_s:.3f}:offset={off:.3f}{nxt}")
+            cur_label = nxt
+            cur_dur = off + shot_clips[i][1]
+        total_dur = cur_dur
+        cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[vout]",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-movflags", "+faststart", stitched_mp4]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Reel xfade failed: {res.stderr[-600:]}")
+
+    # Mix optional procedural ambient audio pad
+    if sb.get("ambient_audio", True):
+        wav_path = os.path.join(tmp_root, "ambient.wav")
+        _gen_ambient_wav(wav_path, total_dur + 0.5)
+        cmd_a = [
+            ffmpeg_bin, "-y", "-i", stitched_mp4, "-i", wav_path,
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+            "-movflags", "+faststart", out_mp4,
+        ]
+        res_a = subprocess.run(cmd_a, capture_output=True, text=True)
+        if res_a.returncode != 0:
+            raise RuntimeError(f"Audio mux failed: {res_a.stderr[-400:]}")
+    else:
+        shutil.copy2(stitched_mp4, out_mp4)
+
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    print(json.dumps({
+        "out_mp4": out_mp4,
+        "bytes": os.path.getsize(out_mp4),
+        "resolution": f"{out_w}x{out_h}",
+        "fps": out_fps,
+        "shots": len(shot_clips),
+        "duration_s": round(total_dur, 2),
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }, indent=2))
 
 def main():
     ap = argparse.ArgumentParser(description="Blend It v4.0 Standalone — AI-First 3D CAD, XPBD Cloth, Spatial QA & Studio Path Tracer")
@@ -1713,7 +2245,7 @@ def main():
     p_ren.set_defaults(func=lambda a: print(json.dumps(render_pipeline(
         input_path=a.input, out_png=a.out_png, mode=a.mode, preset=a.preset,
         lighting=a.lighting, hdr=a.hdr, camera=a.camera, focal=a.focal, dof=a.dof,
-        clip_plane=a.clip_plane, diag_mode=a.diag_mode, spp=a.spp, size=a.size,
+        clip_plane=a.clip_plane, diag_mode=a.diag_mode, spp=a.spp, size=a.size, width=a.width, height=a.height,
         hero_out=a.hero_out, turnaround_out=a.turnaround_out, json_out=a.json_out,
         backend=a.backend, stem=a.stem, fail_on_qa=a.fail_on_qa,
     ), indent=2)))
@@ -1739,6 +2271,38 @@ def main():
     p_ex.add_argument("--lighting", choices=["studio_soft", "studio_dark", "daylight", "rim_dramatic"], default="studio_soft")
     p_ex.add_argument("--engine", choices=["cycles", "eevee", "workbench"], default="cycles")
     p_ex.set_defaults(func=run_exec_bpy)
+
+    p_an = sub.add_parser("animate", help="Render Tier 1 zero-Blender 1080p/4K H.264 MP4 animation")
+    p_an.add_argument("input", help="Path to .blendit.py (with build(cad, t)), .cloth.json, .glb, or .scene.json")
+    p_an.add_argument("--out-mp4", required=True, help="Output MP4 path")
+    p_an.add_argument("--frames", type=int, default=48)
+    p_an.add_argument("--fps", type=int, default=20)
+    p_an.add_argument("--interp-fps", type=int, default=None, help="Optical-flow target FPS (e.g. 24 or 30)")
+    p_an.add_argument("--upscale", default=None, help="Optional Lanczos upscale target e.g. 1920x1080 or 3840x2160")
+    p_an.add_argument("--az-start", type=float, default=25.0)
+    p_an.add_argument("--az-end", type=float, default=145.0)
+    p_an.add_argument("--el-start", type=float, default=22.0)
+    p_an.add_argument("--el-end", type=float, default=28.0)
+    p_an.add_argument("--focal-start", type=float, default=50.0)
+    p_an.add_argument("--focal-end", type=float, default=50.0)
+    p_an.add_argument("--clip-axis", choices=["x", "y", "z", "x-", "y-", "z-"], default=None)
+    p_an.add_argument("--clip-start", type=float, default=0.06)
+    p_an.add_argument("--clip-end", type=float, default=0.0)
+    p_an.add_argument("--clip-t0", type=float, default=0.25)
+    p_an.add_argument("--clip-t1", type=float, default=0.80)
+    p_an.add_argument("--reverse", action="store_true", help="Reverse simulation time t (1 -> 0)")
+    p_an.add_argument("--title", default=None, help="Optional lower-third title overlay")
+    p_an.add_argument("--subtitle", default=None, help="Optional lower-third subtitle overlay")
+    p_an.add_argument("--badge", default=None, help="Optional top-right technical badge")
+    p_an.add_argument("--crf", type=int, default=18)
+    p_an.add_argument("--keep-keyframes", default=None, help="Optional dir to save 4 keyframe PNGs")
+    _add_render_flags(p_an)
+    p_an.set_defaults(func=run_animate)
+
+    p_rl = sub.add_parser("reel", help="Compose a multi-shot 1080p/4K H.264 showcase reel from a JSON storyboard")
+    p_rl.add_argument("storyboard", help="Path to .reel.json storyboard")
+    p_rl.add_argument("--out-mp4", required=True, help="Output MP4 path")
+    p_rl.set_defaults(func=run_reel)
 
     args = ap.parse_args()
     args.func(args)

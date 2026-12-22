@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blend It v3.0 — AI Agent Benchmark Scorer.
+"""Blend It v4.2 — AI Agent Benchmark Scorer.
 
 Evaluates a directory of agent-produced `*_qa.json` reports against `evals/benchmark_prompts.json`
 and prints a deterministic scorecard (first-pass rate, QA errors, dimensional error %).

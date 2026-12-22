@@ -74,6 +74,19 @@ def build_material(name: str, spec: Any, bevel_radius: float = 0.002):
         bc = cfg.get("base_color", [0.7, 0.7, 0.75, 1.0])
         _set_input(toon, ("Color",), tuple(bc if len(bc) == 4 else [*bc, 1.0]))
         nt.links.new(toon.outputs["BSDF"], out.inputs["Surface"]); return mat
+    if st == "glass":
+        gl = nt.nodes.new("ShaderNodeBsdfGlass")
+        bc = cfg.get("base_color", [0.95, 0.98, 0.99, 1.0])
+        _set_input(gl, ("Color",), tuple(bc if len(bc) == 4 else [*bc, 1.0]))
+        _set_input(gl, ("Roughness",), float(cfg.get("roughness", 0.04)))
+        _set_input(gl, ("IOR",), float(cfg.get("ior", 1.50)))
+        nt.links.new(gl.outputs["BSDF"], out.inputs["Surface"]); return mat
+    if st == "emission":
+        em_node = nt.nodes.new("ShaderNodeEmission")
+        ec = cfg.get("emissive", cfg.get("base_color", [1.0, 1.0, 1.0, 1.0]))
+        _set_input(em_node, ("Color",), tuple(ec if len(ec) == 4 else [*ec, 1.0]))
+        _set_input(em_node, ("Strength",), float(cfg.get("emissive_strength", 4.0)))
+        nt.links.new(em_node.outputs["Emission"], out.inputs["Surface"]); return mat
     bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled"); nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     bc = cfg.get("base_color", [0.72, 0.72, 0.75, 1.0])
     if len(bc) == 3: bc = [*bc, 1.0]
@@ -105,6 +118,11 @@ def build_material(name: str, spec: Any, bevel_radius: float = 0.002):
         elif tt == "wave": tex = nt.nodes.new("ShaderNodeTexWave"); tex.inputs["Scale"].default_value = scale; osock = tex.outputs["Fac"]
         elif tt == "brick": tex = nt.nodes.new("ShaderNodeTexBrick"); tex.inputs["Scale"].default_value = scale; osock = tex.outputs["Fac"]
         elif tt == "checker": tex = nt.nodes.new("ShaderNodeTexChecker"); tex.inputs["Scale"].default_value = scale; osock = tex.outputs["Fac"]
+        elif tt == "gabor":
+            try:
+                tex = nt.nodes.new("ShaderNodeTexGabor"); tex.inputs["Scale"].default_value = scale; osock = tex.outputs["Value"]
+            except Exception:
+                tex = nt.nodes.new("ShaderNodeTexNoise"); tex.inputs["Scale"].default_value = scale; tex.inputs["Detail"].default_value = 6.0; osock = tex.outputs["Fac"]
         else: tex = nt.nodes.new("ShaderNodeTexNoise"); tex.inputs["Scale"].default_value = scale; tex.inputs["Detail"].default_value = 6.0; osock = tex.outputs["Fac"]
         nt.links.new(tc.outputs["Object"], tex.inputs["Vector"])
         bump = nt.nodes.new("ShaderNodeBump"); bump.inputs["Strength"].default_value = bump_str; bump.inputs["Distance"].default_value = max(bevel_radius * 0.4, 0.0005)

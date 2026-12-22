@@ -6,12 +6,12 @@ Orchestrated by `scripts/blender_bridge.py` (`--backend blender`, `model-blender
 
 | Module | Responsibility |
 | :--- | :--- |
-| `shader_graph.py` | Procedural Principled BSDF materials, 11 calibrated presets, automatic hard-surface Bevel shader injection on imported `.glb` meshes |
+| `shader_graph.py` | Procedural Principled BSDF materials, 16 calibrated presets, automatic hard-surface Bevel shader injection on imported `.glb` meshes |
 | `render_and_comp.py` | Cycles CPU (+ OpenImageDenoise), EEVEE, Workbench, AgX / color management, studio cyclorama lighting, compositor post-FX (`bloom`, `vignette`, etc.) |
 | `modeling_and_uv.py` | Primitives, BMesh edit ops, 54 Blender modifiers (`subsurf`, `bevel`, `solidify`, `array`, `mirror`, `boolean`, etc.), Smart UV Project |
 | `geo_nodes.py` | Procedural Geometry Nodes presets |
 | `physics_sim.py` | Cloth, Collision, Rigid Body, Soft Body, Fluid, Ocean, and 13 Force Fields |
-| `anim_gp_vse.py` | Grease Pencil Line Art & animation video rendering (`--out-video`) |
+| `anim_gp_vse.py` | Grease Pencil Line Art & turntable/keyframe MP4 animation (`--out-video`) |
 | `io_pipeline.py` | Universal import/export (`.glb`/`.gltf`/`.usd`/`.usdz`/`.abc`/`.fbx`/`.obj`/`.stl`/`.ply`/`.blend`) & managed `exec-bpy` script runner |
 
 ## CLI Commands

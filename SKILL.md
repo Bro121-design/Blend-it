@@ -1,8 +1,8 @@
 ---
 name: blend-it
-description: Design, build, drape cloth, validate, path-trace, and export watertight 3D CAD parts, mechanical assemblies, XPBD cloth simulations, staged product scenes, and modular Blender Cycles/GeoNodes renders using Blend It v4.0 Standalone (pure-Python manifold3d + trimesh CAD kernel + SVG blueprints + C++17 XPBD cloth simulator + C++17 Monte Carlo path tracer with À-Trous denoiser, AgX, Spatial Truth JSON, and 7-plugin Tier 2 headless Blender bridge). Zero Node.js, zero npm, zero GPU required.
+description: Build, drape cloth, animate 1080p/4K MP4 videos and multi-shot reels, validate, path-trace, and export watertight 3D CAD parts, mechanical assemblies, fabric simulations, staged product shots, SVG blueprints, and headless Blender Cycles/GeoNodes renders using Blend It v4.2.
 ---
-# Blend It v4.0 Standalone
+# Blend It v4.2 Standalone
 
 AI-first, dual-tier 3D CAD, XPBD cloth physics, spatial QA, and photoreal studio path tracing pipeline with **zero Node.js/npm** and **zero GPU** required for Tier 1.
 
@@ -23,7 +23,7 @@ AI-first, dual-tier 3D CAD, XPBD cloth physics, spatial QA, and photoreal studio
 - **Never render with PIL/matplotlib pixel loops.** Render via `scripts/aether3d_build.py` (compiled C++17 path tracer + À-Trous denoiser + AgX, or optional headless Blender).
 - **Never fake realistic human characters with stacked cylinders.** Import a real anatomical `.glb` base mesh via `render`, or state that an external mesh/Blender pipeline is required.
 - **Resolve scripts relative to the skill root** (`python3 <skill_dir>/scripts/aether3d_build.py ...`).
-- **Native `.step` note:** Tier 1 exports exact `.glb`, `.stl`, `.3mf`, `.obj`, and `_blueprint.svg`; `.step` emits a warning noting optional `build123d`/OCP is required.
+- **Export notes:** Tier 1 exports exact `.glb`, `.stl`, `.obj`, `_blueprint.svg`, and 1080p/4K/9:16 H.264 `.mp4` videos & multi-shot reels (`animate`, `reel`); `.3mf` requires optional `networkx` + `lxml` (check `tier1_3mf_ready` in `doctor`), and `.step` emits a warning noting optional `build123d`/OCP is required.
 
 ## Core Commands
 
@@ -43,7 +43,13 @@ python3 scripts/aether3d_build.py cloth examples/08_cloth_drape_table.cloth.json
 python3 scripts/aether3d_build.py render model.glb ./out/inspect.png \
   --mode sheet --preset studio --clip-plane x=mid --json-out ./out/qa.json
 
-# 5. Tier 2 Modular Blender validation (offline) / execution (when Blender installed)
+# 5. Tier 1 zero-Blender 1080p/4K MP4 animation & multi-shot reels (widescreen, optical-flow interp, HUD, audio)
+python3 scripts/aether3d_build.py animate part.blendit.py \
+  --out-mp4 ./out/demo_1080p.mp4 --width 960 --height 540 --upscale 1920x1080 \
+  --frames 48 --fps 12 --interp-fps 24 --spp 12 --lighting studio_dark
+python3 scripts/aether3d_build.py reel storyboard.reel.json --out-mp4 ./out/showcase_1080p.mp4
+
+# 6. Tier 2 Modular Blender validation (offline) / execution (when Blender installed)
 python3 scripts/blender_bridge.py validate examples/09_cycles_compositor_geodesign.blender.json
 python3 scripts/aether3d_build.py model-blender examples/09_cycles_compositor_geodesign.blender.json \
   --out-dir ./out --stem showcase --engine cycles --preset studio --fail-on-qa

@@ -1855,7 +1855,7 @@ int main(int argc, char** argv) {
     std::string metricsPath;
     std::string clipSpec;
     int sppOverride = -1;
-    int sizeOverride = -1;
+    int sizeOverride = -1, widthOverride = -1, heightOverride = -1;
     float camAz = 38.0f, camEl = 26.0f;
     float focalMm = 50.0f;
     float dofFstop = 0.0f;
@@ -1874,6 +1874,8 @@ int main(int argc, char** argv) {
         else if (a == "--clip-plane") clipSpec = nextVal();
         else if (a == "--spp") sppOverride = std::atoi(nextVal().c_str());
         else if (a == "--size") sizeOverride = std::atoi(nextVal().c_str());
+        else if (a == "--width") widthOverride = std::atoi(nextVal().c_str());
+        else if (a == "--height") heightOverride = std::atoi(nextVal().c_str());
         else if (a == "--focal") focalMm = std::strtof(nextVal().c_str(), nullptr);
         else if (a == "--dof") dofFstop = std::strtof(nextVal().c_str(), nullptr);
         else if (a == "--camera") {
@@ -1938,12 +1940,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    int outW = tileSz, outH = tileSz;
+    int outW = (widthOverride > 0) ? std::max(64, std::min(3840, widthOverride)) : tileSz;
+    int outH = (heightOverride > 0) ? std::max(64, std::min(2160, heightOverride)) : tileSz;
     std::vector<uint8_t> finalRgb;
     TileStats mainStats;
 
     if (mode == "hero") {
-        Camera cam = Camera::autoFrame(normMin, normMax, camAz, camEl, focalMm, dofFstop, tileSz, tileSz);
+        Camera cam = Camera::autoFrame(normMin, normMax, camAz, camEl, focalMm, dofFstop, outW, outH);
         renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, finalRgb, &mainStats);
     } else if (mode == "turnaround") {
         outW = tileSz * 4;

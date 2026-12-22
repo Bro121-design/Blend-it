@@ -1,6 +1,6 @@
 # Standalone Python CAD API Reference (`scripts/cad_kernel.py`)
 
-Blend It v3.0 Standalone replaces external CAD CLIs with `BlendItCAD`, a pure-Python exact manifold CSG kernel powered by `manifold3d` (Apache-2.0) and `trimesh` (MIT).
+Blend It v4.2 Standalone replaces external CAD CLIs with `BlendItCAD`, a pure-Python exact manifold CSG kernel powered by `manifold3d` (Apache-2.0) and `trimesh` (MIT).
 
 ## 1. Script Contract & Coordinate System
 

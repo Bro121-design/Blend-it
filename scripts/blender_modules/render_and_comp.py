@@ -63,6 +63,22 @@ def apply_compositor_post_fx(post_fx: List[Any]):
         elif ft == "sharpen":
             fl = nt.nodes.new("CompositorNodeFilter"); fl.filter_type = "SHARPEN"; fl.inputs["Fac"].default_value = float(fx.get("strength", 0.25))
             nt.links.new(curr, fl.inputs["Image"]); curr = fl.outputs["Image"]
+        elif ft == "defocus":
+            df = nt.nodes.new("CompositorNodeDefocus")
+            df.use_zbuffer = bool(fx.get("use_zbuffer", True))
+            df.f_stop = float(fx.get("f_stop", 2.8))
+            df.blur_max = float(fx.get("blur_max", 16.0))
+            nt.links.new(curr, df.inputs["Image"])
+            if "Depth" in rl.outputs and "Z" in df.inputs:
+                nt.links.new(rl.outputs["Depth"], df.inputs["Z"])
+            curr = df.outputs["Image"]
+        elif ft == "color_balance":
+            cb = nt.nodes.new("CompositorNodeColorBalance")
+            cb.correction_method = "LIFT_GAMMA_GAIN"
+            cb.lift = tuple(float(v) for v in fx.get("lift", [1.0, 1.0, 1.0]))
+            cb.gamma = tuple(float(v) for v in fx.get("gamma", [1.0, 1.0, 1.0]))
+            cb.gain = tuple(float(v) for v in fx.get("gain", [1.0, 1.0, 1.0]))
+            nt.links.new(curr, cb.inputs["Image"]); curr = cb.outputs["Image"]
     nt.links.new(curr, comp.inputs["Image"])
 
 

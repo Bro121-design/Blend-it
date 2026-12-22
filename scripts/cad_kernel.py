@@ -977,7 +977,15 @@ class BlendItCAD:
             sc = trimesh.Scene()
             for rec in self.parts:
                 sc.add_geometry(rec.solid.to_trimesh(), node_name=rec.name, geom_name=rec.name)
-            data = sc.export(file_type=fmt)
+            try:
+                data = sc.export(file_type=fmt)
+            except ModuleNotFoundError as exc:
+                if fmt == "3mf":
+                    raise RuntimeError(
+                        f"3MF export requires optional package '{exc.name}' (`pip install networkx lxml`), "
+                        "or omit `3mf` from --formats."
+                    ) from exc
+                raise
         else:
             raise ValueError(f"Unsupported export format '.{fmt}' (supported: glb, stl, 3mf, obj)")
 
