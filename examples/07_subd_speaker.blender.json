@@ -1,0 +1,146 @@
+{
+  "name": "Minimalist Desktop Studio Speaker",
+  "units": "mm",
+  "focal_mm": 65.0,
+  "camera": "36,20",
+  "objects": [
+    {
+      "name": "cabinet",
+      "primitive": "cube",
+      "size": [
+        130,
+        115,
+        195
+      ],
+      "location": [
+        0,
+        0,
+        97.5
+      ],
+      "material": "walnut_wood",
+      "smooth": true,
+      "modifiers": [
+        {
+          "type": "bevel",
+          "width": 8.0,
+          "segments": 4,
+          "limit_method": "ANGLE"
+        },
+        {
+          "type": "subsurf",
+          "levels": 2
+        }
+      ]
+    },
+    {
+      "name": "front_baffle",
+      "primitive": "cube",
+      "size": [
+        116,
+        8,
+        180
+      ],
+      "location": [
+        0,
+        -56.5,
+        97.5
+      ],
+      "material": "anodized_black",
+      "smooth": true,
+      "modifiers": [
+        {
+          "type": "bevel",
+          "width": 3.0,
+          "segments": 3,
+          "limit_method": "ANGLE"
+        }
+      ]
+    },
+    {
+      "name": "woofer_ring",
+      "primitive": "torus",
+      "location": [
+        0,
+        -61.0,
+        74.0
+      ],
+      "rotation_deg": [
+        90,
+        0,
+        0
+      ],
+      "params": {
+        "major_radius": 36.0,
+        "minor_radius": 4.2,
+        "major_segments": 64,
+        "minor_segments": 24
+      },
+      "material": "raw_brass",
+      "smooth": true
+    },
+    {
+      "name": "woofer_cone",
+      "primitive": "cone",
+      "location": [
+        0,
+        -56.0,
+        74.0
+      ],
+      "rotation_deg": [
+        -90,
+        0,
+        0
+      ],
+      "params": {
+        "radius1": 33.0,
+        "radius2": 9.0,
+        "depth": 11.0,
+        "segments": 64
+      },
+      "material": "woven_fabric",
+      "smooth": true
+    },
+    {
+      "name": "tweeter_dome",
+      "primitive": "uv_sphere",
+      "location": [
+        0,
+        -60.0,
+        142.0
+      ],
+      "scale": [
+        1.0,
+        0.45,
+        1.0
+      ],
+      "params": {
+        "radius": 14.0,
+        "segments": 48,
+        "rings": 24
+      },
+      "material": "brushed_aluminum",
+      "smooth": true
+    },
+    {
+      "name": "power_led",
+      "primitive": "cylinder",
+      "location": [
+        42.0,
+        -61.2,
+        22.0
+      ],
+      "rotation_deg": [
+        90,
+        0,
+        0
+      ],
+      "params": {
+        "radius": 2.2,
+        "depth": 2.0,
+        "segments": 24
+      },
+      "material": "emissive_led",
+      "smooth": true
+    }
+  ]
+}

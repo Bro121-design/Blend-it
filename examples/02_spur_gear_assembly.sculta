@@ -1,0 +1,33 @@
+# Canonical Example 02: Meshing Spur Gear Assembly (Multi-Part Steel + Brass + Base Plate)
+units("mm")
+
+m = 2.0
+z1 = 12
+z2 = 24
+h = 10.0
+cd = m * (z1 + z2) / 2.0
+base_h = 6.0
+
+def ring(n, r, z=0) = [(r * cos(2 * pi * i / n), r * sin(2 * pi * i / n), z) for i in range(n)]
+
+base_plate = box(cd + 68.0, 62.0, base_h, at=(cd / 2.0, 0, base_h / 2.0))
+  | bevel(vertical, 5.0, segs=3)
+  | mat("anodized_black", color=(0.14, 0.15, 0.17), metallic=0.88, roughness=0.30)
+
+shaft_pinion = cyl(2.9, base_h + h + 4.0, segs=32, z0=0.0)
+  | mat("steel_shaft_a", color=(0.62, 0.65, 0.69), metallic=0.92, roughness=0.32)
+
+shaft_wheel = cyl(3.9, base_h + h + 4.0, segs=32, at=(cd, 0, 0), z0=0.0)
+  | mat("steel_shaft_b", color=(0.62, 0.65, 0.69), metallic=0.92, roughness=0.32)
+
+pinion = gear(z1, module=m, h=h, bore=3.05, z0=base_h + 0.5)
+  | mat("steel_gear", color=(0.68, 0.72, 0.78), metallic=0.92, roughness=0.26)
+
+_lightening = cyl(3.2, h + 10.0, segs=24, z0=base_h - 4.0)
+wheel = gear(z2, module=m, h=h, bore=4.05, z0=base_h + 0.5)
+  | cut(_lightening, at=ring(6, 14.0, 0))
+  | rot(0, 0, 180.0 / z2)
+  | move(cd, 0, 0)
+  | mat("machined_brass", color=(0.84, 0.67, 0.32), metallic=0.94, roughness=0.24)
+
+clearance(pinion, wheel)

@@ -1,0 +1,35 @@
+# Canonical Example 03: Shelled Electronics Enclosure with Standoffs, Port, Clear Window & Status LED
+units("mm")
+
+W = 100.0
+D = 68.0
+H = 26.0
+wall = 3.0
+
+_usb_cut = box(14.0, 12.0, 8.0, at=(0, -D/2, 10.0))
+_standoff = pipe(4.0, 1.6, 8.0, segs=24) | align_z0(wall - 0.5)
+_so_pts = [(-38, -22, 0), (38, -22, 0), (-38, 22, 0), (38, 22, 0)]
+
+housing = box(W, D, H, z0=0)
+  | bevel(vertical, 6.0, segs=4)
+  | shell(wall, open_top=true)
+  | add(_standoff, at=_so_pts)
+  | cut(_usb_cut)
+  | mat("matte_abs", color=(0.18, 0.19, 0.22), metallic=0.0, roughness=0.50)
+
+_win_cut = box(48.0, 26.0, 12.0, at=(-8, 0, H + 1.5))
+_led_cut = cyl(2.6, 12.0, segs=24, at=(32, 0, H + 1.5))
+
+lid = box(W, D, 3.2, z0=H + 0.35)
+  | bevel(vertical, 6.0, segs=4)
+  | cut(_win_cut)
+  | cut(_led_cut)
+  | mat("brushed_alu_lid", color=(0.74, 0.76, 0.79), metallic=0.92, roughness=0.26)
+
+window = box(47.4, 25.4, 2.0, at=(-8, 0, H + 1.95))
+  | mat("acrylic_window", color=(0.94, 0.98, 1.0), metallic=0.0, roughness=0.05, transmission=0.92, ior=1.50)
+
+status_led = cyl(2.3, 2.4, segs=24, at=(32, 0, H + 1.0))
+  | mat("emerald_led", color=(0.12, 0.90, 0.48), metallic=0.0, roughness=0.20, emissive=(0.15, 1.0, 0.52), emissive_strength=5.0)
+
+clearance(housing, lid)

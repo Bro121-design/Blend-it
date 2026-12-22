@@ -1,0 +1,62 @@
+name: Blend It CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpp-and-python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade pip numpy Pillow
+
+      - name: Syntax check Python scripts
+        run: |
+          python3 -m py_compile scripts/aether3d_build.py scripts/blender_bridge.py evals/run_eval.py
+          python3 -m py_compile tests/test_glb_and_spatial.py tests/test_raytracer_e2e.py tests/test_blender_bridge.py
+
+      - name: Strict C++17 compile (-Wall -Wextra -Wpedantic -Werror)
+        run: |
+          g++ -O3 -fno-math-errno -fno-trapping-math -std=c++17 -pthread             -Wall -Wextra -Wpedantic -Werror             scripts/aether3d_rt.cpp -o /tmp/aether3d_rt_ci
+
+      - name: Run GLB Parser & Spatial Truth unit tests
+        run: python3 tests/test_glb_and_spatial.py
+
+      - name: Run C++17 Raytracer E2E + ASan/UBSan sanitizer tests
+        run: BLEND_IT_RUN_SANITIZER=1 python3 tests/test_raytracer_e2e.py
+
+      - name: Run Blender Bridge recipe & schema tests
+        run: python3 tests/test_blender_bridge.py
+
+      - name: Doctor self-check
+        run: python3 scripts/aether3d_build.py doctor
+
+  sculta-examples-smoke:
+    runs-on: ubuntu-latest
+    needs: cpp-and-python-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Python dependencies
+        run: python3 -m pip install numpy Pillow
+      - name: Build and QA-check canonical .sculta examples
+        run: |
+          mkdir -p out_ci
+          for f in examples/01_flanged_bracket.sculta examples/02_spur_gear_assembly.sculta examples/03_electronics_enclosure.sculta examples/04_revolved_vessel.sculta examples/05_threaded_fastener.sculta; do
+            stem=$(basename "$f" .sculta)
+            echo "=== Building $stem ==="
+            python3 scripts/aether3d_build.py build "$f" --out-dir out_ci --stem "$stem" --preset draft --fail-on-qa
+          done

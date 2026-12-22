@@ -4,6 +4,7 @@ __pycache__/
 *.out
 *.ppm
 *.bin
+*.a3dm
 out/
 dist/
 .aether3d-runtime/

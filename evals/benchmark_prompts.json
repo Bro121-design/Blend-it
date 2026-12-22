@@ -1,0 +1,132 @@
+{
+  "benchmark_version": "3.0",
+  "description": "10 standardized prompts measuring AI agent first-pass CAD/render accuracy, QA compliance, and dimensional precision.",
+  "tasks": [
+    {
+      "id": "T01_bracket",
+      "category": "cad_single",
+      "prompt": "Build a 90x60x10 mm brushed aluminum mounting bracket with a central 24 mm bore boss and 4 corner counterbored M6 holes.",
+      "expected_size_mm": [
+        90,
+        60,
+        28
+      ],
+      "tolerance_pct": 8,
+      "min_parts": 1,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T02_gears",
+      "category": "cad_assembly",
+      "prompt": "Build a meshing 12-tooth steel pinion and 24-tooth brass spur gear (module 2, height 10 mm) mounted on an anodized black base plate with shafts.",
+      "expected_size_mm": [
+        104,
+        62,
+        20
+      ],
+      "tolerance_pct": 12,
+      "min_parts": 4,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T03_enclosure",
+      "category": "cad_assembly",
+      "prompt": "Design a 100x68x26 mm matte ABS electronics enclosure with 3 mm walls, 4 internal PCB standoffs, USB-C cutout, brushed aluminum lid, clear acrylic window, and emerald status LED.",
+      "expected_size_mm": [
+        100,
+        68,
+        29.5
+      ],
+      "tolerance_pct": 10,
+      "min_parts": 4,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T04_vessel",
+      "category": "revolve_organic",
+      "prompt": "Model a 118 mm tall smooth revolved terracotta ceramic vessel with an organic belly curve and a machined brass rim collar.",
+      "expected_size_mm": [
+        92,
+        92,
+        120
+      ],
+      "tolerance_pct": 12,
+      "min_parts": 2,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T05_bolt",
+      "category": "cad_thread",
+      "prompt": "Build an M12 titanium hex socket bolt with real helical threads and a separate dark steel washer seated below the head.",
+      "expected_size_mm": [
+        23,
+        23,
+        42
+      ],
+      "tolerance_pct": 15,
+      "min_parts": 2,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T06_heatsink",
+      "category": "cad_pattern",
+      "prompt": "Create an 80x80x35 mm extruded anodized black aluminum heatsink with a 6 mm baseplate and 11 evenly spaced cooling fins plus 4 mounting holes.",
+      "expected_size_mm": [
+        80,
+        80,
+        35
+      ],
+      "tolerance_pct": 8,
+      "min_parts": 1,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T07_ghee_jar",
+      "category": "product_packaging",
+      "prompt": "Design a minimalist 500g amber glass jar (82 mm diameter, 115 mm tall) with a chamfered matte brass screw lid and flush label recess.",
+      "expected_size_mm": [
+        82,
+        82,
+        115
+      ],
+      "tolerance_pct": 10,
+      "min_parts": 2,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T08_phone_stand",
+      "category": "cad_ergonomic",
+      "prompt": "Design a minimalist machined aluminum desktop smartphone stand (75x90x110 mm) angled at 65 degrees with a front lip and rear cable-routing slot.",
+      "expected_size_mm": [
+        75,
+        90,
+        110
+      ],
+      "tolerance_pct": 15,
+      "min_parts": 1,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T09_speaker_subd",
+      "category": "blender_subd",
+      "prompt": "Create a desktop studio monitor speaker (130x115x195 mm) with beveled walnut SubD cabinet, anodized front baffle, brass woofer trim, woven cone, aluminum dome tweeter, and emerald LED.",
+      "expected_size_mm": [
+        130,
+        115,
+        195
+      ],
+      "tolerance_pct": 10,
+      "min_parts": 5,
+      "require_zero_errors": true
+    },
+    {
+      "id": "T10_staged_scene",
+      "category": "multi_asset_scene",
+      "prompt": "Stage two finished .glb assets on a studio cyclorama using scene.json with floor snapping, studio_soft lighting, and a 65 mm focal length.",
+      "expected_size_mm": null,
+      "tolerance_pct": 25,
+      "min_parts": 2,
+      "require_zero_errors": true
+    }
+  ]
+}

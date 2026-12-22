@@ -1,0 +1,40 @@
+{
+  "lighting": "studio_soft",
+  "preset": "studio",
+  "focal_mm": 65.0,
+  "camera": "34,22",
+  "assets": [
+    {
+      "name": "hero_enclosure",
+      "path": "../out/enclosure.glb",
+      "translate": [
+        -0.04,
+        0.0,
+        0.0
+      ],
+      "rotate_deg": [
+        0.0,
+        -18.0,
+        0.0
+      ],
+      "scale": 1.0,
+      "snap_to_floor": true
+    },
+    {
+      "name": "bracket_companion",
+      "path": "../out/bracket.glb",
+      "translate": [
+        0.08,
+        0.0,
+        0.03
+      ],
+      "rotate_deg": [
+        0.0,
+        24.0,
+        0.0
+      ],
+      "scale": 1.0,
+      "snap_to_floor": true
+    }
+  ]
+}
