@@ -942,8 +942,8 @@ struct Camera {
         c.right = normalize(cross(c.fwd, worldUp));
         c.up = cross(c.right, c.fwd);
 
-        // Project all 8 bbox corners onto camera basis to solve exact distance for ~74% frame fill
-        constexpr float fillTarget = 0.74f;
+        // Project all 8 bbox corners onto camera basis to solve exact distance for ~80% frame fill
+        constexpr float fillTarget = 0.80f;
         float reqDist = 0.5f;
         for (int i = 0; i < 8; ++i) {
             Vec3 corner(
@@ -1040,7 +1040,7 @@ static void denoiseATrous(TileBuffers& tb, int passes = 3) {
 
     for (int pass = 0; pass < passes; ++pass) {
         int step = 1 << pass;
-        float sigmaC = 0.65f / static_cast<float>(1 << pass);
+        float sigmaC = 0.90f / static_cast<float>(1 << pass);
         float sigmaN = 0.14f;
         float sigmaD = 0.045f;
         float sigmaA = 0.18f;
@@ -1186,7 +1186,7 @@ static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& cli
             }
             if (bounce > 1) {
                 float mc = maxComp(contrib * throughput);
-                if (mc > 8.0f) contrib = contrib * (8.0f / mc);
+                if (mc > 4.0f) contrib = contrib * (4.0f / mc);
             }
             radiance += throughput * contrib;
             break;
@@ -1196,7 +1196,7 @@ static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& cli
             Vec3 env = rig.evalEnv(rd);
             if (bounce > 0) {
                 float mc = maxComp(env * throughput);
-                if (mc > 8.0f) env = env * (8.0f / mc);
+                if (mc > 4.0f) env = env * (4.0f / mc);
             }
             radiance += throughput * env;
             if (bounce == 0) {
@@ -1339,7 +1339,7 @@ static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& cli
                     Vec3 direct = throughput * f * l.radiance * (ndl * misW / std::max(lightPdf, 1e-6f));
                     if (bounce > 0) {
                         float mc = maxComp(direct);
-                        if (mc > 8.0f) direct = direct * (8.0f / mc);
+                        if (mc > 4.0f) direct = direct * (4.0f / mc);
                     }
                     if (isFiniteVec(direct)) radiance += direct;
                 }
@@ -1405,6 +1405,9 @@ struct TileStats {
     uint64_t meshPixels = 0;
     uint64_t backfacePixels = 0;
     uint64_t specClipPixels = 0;
+    int minX = 1000000, maxX = -1;
+    int minY = 1000000, maxY = -1;
+    int tileW = 0, tileH = 0;
     double lumaSum = 0.0;
 };
 
@@ -1470,7 +1473,13 @@ static void renderBeautyTile(const BVH& bvh, const StudioRig& rig, const Camera&
                     tb.hitMask[idx] = domMask;
 
                     localStats.totalPixels++;
-                    if (meshHits * 2 >= spp) localStats.meshPixels++;
+                    if (meshHits * 2 >= spp) {
+                        localStats.meshPixels++;
+                        localStats.minX = std::min(localStats.minX, x);
+                        localStats.maxX = std::max(localStats.maxX, x);
+                        localStats.minY = std::min(localStats.minY, y);
+                        localStats.maxY = std::max(localStats.maxY, y);
+                    }
                     if (backHits * 2 >= spp) localStats.backfacePixels++;
                 }
             }
@@ -1485,10 +1494,18 @@ static void renderBeautyTile(const BVH& bvh, const StudioRig& rig, const Camera&
 
     outRgb.resize(static_cast<size_t>(cam.width) * cam.height * 3u);
     TileStats agg;
+    agg.tileW = cam.width;
+    agg.tileH = cam.height;
     for (const auto& ts : threadStats) {
         agg.totalPixels += ts.totalPixels;
         agg.meshPixels += ts.meshPixels;
         agg.backfacePixels += ts.backfacePixels;
+        if (ts.maxX >= 0) {
+            agg.minX = std::min(agg.minX, ts.minX);
+            agg.maxX = std::max(agg.maxX, ts.maxX);
+            agg.minY = std::min(agg.minY, ts.minY);
+            agg.maxY = std::max(agg.maxY, ts.maxY);
+        }
     }
 
     for (size_t i = 0; i < tb.beauty.size(); ++i) {
@@ -2008,6 +2025,12 @@ int main(int argc, char** argv) {
         double meanLum = mainStats.totalPixels > 0
             ? (mainStats.lumaSum / static_cast<double>(mainStats.totalPixels))
             : 0.0;
+        double bboxSpanPct = 0.0;
+        if (mainStats.maxX >= 0 && mainStats.tileW > 0 && mainStats.tileH > 0) {
+            double spanW = 100.0 * static_cast<double>(mainStats.maxX - mainStats.minX + 1) / static_cast<double>(mainStats.tileW);
+            double spanH = 100.0 * static_cast<double>(mainStats.maxY - mainStats.minY + 1) / static_cast<double>(mainStats.tileH);
+            bboxSpanPct = std::max(spanW, spanH);
+        }
 
         Vec3 sz = worldMax - worldMin;
         std::ofstream mf(metricsPath);
@@ -2024,6 +2047,7 @@ int main(int argc, char** argv) {
            << "  \"height\": " << outH << ",\n"
            << "  \"render_ms\": " << ms << ",\n"
            << "  \"frame_coverage_pct\": " << frameCov << ",\n"
+           << "  \"bbox_span_pct\": " << bboxSpanPct << ",\n"
            << "  \"backface_pixel_pct\": " << backPct << ",\n"
            << "  \"specular_clip_pct\": " << clipPct << ",\n"
            << "  \"mean_luminance\": " << meanLum << ",\n"

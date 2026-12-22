@@ -4,7 +4,7 @@ AI-generated 3D models look fake for two reasons: **impossible CG geometry** (ra
 
 ## 1. Physically Calibrated PBR Table
 
-Values below are display sRGB `(r, g, b)` suitable for `sculta-3d` `mat(...)` (auto-linearized in `.glb`). Keep dielectric channels inside `0.04–0.85` to avoid `E_SPECULAR_CLIP`.
+Values below are display sRGB `(r, g, b)` suitable for `cad.add_part(...)` in `.blendit.py` (auto-linearized in `.glb`). Keep dielectric channels inside `0.04–0.85` to avoid `E_SPECULAR_CLIP`.
 
 | Material | `color` (sRGB) | `metallic` | `roughness` | Extra (`transmission` / `ior` / `emissive`) |
 | :--- | :--- | ---: | ---: | :--- |
@@ -16,7 +16,7 @@ Values below are display sRGB `(r, g, b)` suitable for `sculta-3d` `mat(...)` (a
 | **Matte ABS / Injection Plastic** | `(0.20, 0.21, 0.24)` | `0.00` | `0.52` | — |
 | **Off-White Enclosure Polymer** | `(0.82, 0.81, 0.78)` | `0.00` | `0.44` | — |
 | **Satin Terracotta Ceramic** | `(0.72, 0.38, 0.25)` | `0.00` | `0.62` | — |
-| **Glazed Porcelain** | `(0.84, 0.83, 0.80)` | `0.00` | `0.18` | `clearcoat` in Blender preset |
+| **Glazed Porcelain** | `(0.84, 0.83, 0.80)` | `0.00` | `0.18` | `clearcoat=0.6` |
 | **Walnut Hardwood** | `(0.34, 0.21, 0.13)` | `0.00` | `0.46` | — |
 | **Clear Acrylic / Glass Window** | `(0.95, 0.98, 0.99)` | `0.00` | `0.05` | `transmission=0.92, ior=1.50` |
 | **Amber Glass** | `(0.78, 0.42, 0.12)` | `0.00` | `0.06` | `transmission=0.90, ior=1.52` |
@@ -26,7 +26,7 @@ Values below are display sRGB `(r, g, b)` suitable for `sculta-3d` `mat(...)` (a
 
 ## 2. Mandatory Hard-Surface Realism Checklist
 
-1. **No razor-sharp 90° edges:** Every external machined or molded edge must have at least a `0.5–2.0 mm` chamfer/bevel (`bevel(vertical, r, segs=3)` or `bevel` modifier). Real edges catch specular highlights; mathematical 90° edges disappear.
+1. **No razor-sharp 90° edges:** Every external machined or molded edge must have at least a `0.5–2.0 mm` chamfer/bevel (`cad.bevel_box(..., r=..., chamfer=...)` or `bevel` modifier). Real edges catch specular highlights; mathematical 90° edges disappear.
 2. **Real panel seam gaps (`0.25–0.50 mm`):** Separate lids, bezels, and mating housings with a physical reveal/clearance rather than letting boxes interpenetrate (`E_INTERPENETRATION`).
 3. **Functional wall thickness:** Hollow enclosures must use realistic walls (`2.0–4.0 mm` for molded plastic, `1.5–3.0 mm` for machined aluminum) — verify with `--clip-plane x=mid`.
 4. **Fasteners, bosses & recesses:** Add counterbores, screw standoffs, recessed ports, or rubber feet (`1–2 mm` lift with grounded pads) so silhouettes read as engineered products, not primitive blocks.

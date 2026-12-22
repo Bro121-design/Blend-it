@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Blend It v3.0 — Unified Dual-Tier AI-First 3D CAD, Spatial QA & Studio Path Tracing Runner.
+"""Blend It v3.0 Standalone — Unified Dual-Tier AI-First 3D CAD, Spatial QA & Studio Path Tracing Runner.
 
-Tier 1 (Zero-GPU, zero Blender required):
-  - Local cached `sculta-3d` (Rust/WASM exact manifold CSG kernel + blueprints)
+Tier 1 (Zero-GPU, zero Node.js/npm, zero Blender required):
+  - Standalone Python CAD kernel (`scripts/cad_kernel.py`: manifold3d + trimesh + SVG blueprints)
   - Hardened GLB 2.0 parser + A3DM v2 packer + Per-Part Spatial Truth JSON
   - Compiled C++17 Monte Carlo Path Tracer + À-Trous Denoiser + AgX + Cutaway
 
@@ -35,14 +35,22 @@ try:
 except ImportError:
     Image = ImageDraw = ImageFont = None
 
+try:
+    import manifold3d as _m3d
+except ImportError:
+    _m3d = None
+
+try:
+    import trimesh as _trimesh
+except ImportError:
+    _trimesh = None
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 RT_SRC = os.path.join(SCRIPT_DIR, "aether3d_rt.cpp")
 BLENDER_BRIDGE = os.path.join(SCRIPT_DIR, "blender_bridge.py")
 RUNTIME_DIR = os.path.expanduser("~/.aether3d-runtime")
 RT_BIN = os.path.join(RUNTIME_DIR, "aether3d_rt")
 RT_STAMP = os.path.join(RUNTIME_DIR, "aether3d_rt.sha256")
-SCULTA_BIN = os.path.join(RUNTIME_DIR, "node_modules", ".bin", "sculta-3d")
-SCULTA_PINNED_VERSION = "latest"  # Override via BLEND_IT_SCULTA_VERSION or --upgrade-runtime
 
 A3DM_MAGIC = b"A3DM"
 A3DM_VERSION = 2
@@ -138,28 +146,6 @@ def ensure_raytracer(force_rebuild: bool = False) -> str:
     with open(RT_STAMP, "w", encoding="utf-8") as f:
         f.write(stamp_key + "\n")
     return RT_BIN
-
-
-def ensure_sculta(upgrade: bool = False) -> str:
-    os.makedirs(RUNTIME_DIR, exist_ok=True)
-    if not upgrade and os.path.exists(SCULTA_BIN):
-        return SCULTA_BIN
-    npm = shutil.which("npm")
-    if not npm:
-        raise RuntimeError("`npm` is required to install local `sculta-3d` runtime. Run `doctor` for details.")
-    ver = os.environ.get("BLEND_IT_SCULTA_VERSION", SCULTA_PINNED_VERSION)
-    pkg = f"sculta-3d@{ver}" if ver else "sculta-3d"
-    env = os.environ.copy()
-    cache = os.path.expanduser("~/.npm-cache")
-    os.makedirs(cache, exist_ok=True)
-    env["npm_config_cache"] = cache
-    res = subprocess.run(
-        [npm, "install", "--prefix", RUNTIME_DIR, "--no-audit", "--no-fund", pkg],
-        env=env, capture_output=True, text=True,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"Failed to install {pkg}:\nSTDERR:\n{res.stderr}\nSTDOUT:\n{res.stdout}")
-    return SCULTA_BIN
 
 
 def find_blender() -> Optional[str]:
@@ -886,17 +872,24 @@ def compute_spatial_truth(scene: Dict[str, Any], rt_metrics: Optional[Dict[str, 
     if rt_metrics:
         bf = float(rt_metrics.get("backface_pixel_pct", 0.0))
         cov = float(rt_metrics.get("frame_coverage_pct", 0.0))
+        span = float(rt_metrics.get("bbox_span_pct", 0.0))
+        has_span = "bbox_span_pct" in rt_metrics
         clip = float(rt_metrics.get("specular_clip_pct", 0.0))
         if bf > 0.25:
             errors.append({
                 "code": "E_BACKFACE",
                 "message": f"Detected {bf:.2f}% inverted back-face pixels on single-sided solids.",
-                "fix": "Check winding / negative scale transforms or verify watertightness with `sculta-3d eval --strict`.",
+                "fix": "Check winding / negative scale transforms or verify watertightness via `cad.validate_all()` in `scripts/cad_kernel.py`.",
             })
-        if cov < 12.0 or cov > 95.0:
+        out_of_frame = (span < 25.0 or span > 97.0 or cov < 3.0) if has_span else (cov < 3.0 or cov > 95.0)
+        if out_of_frame:
             errors.append({
                 "code": "E_OUT_OF_FRAME",
-                "message": f"Abnormal frame coverage ({cov:.1f}%).",
+                "message": (
+                    f"Abnormal frame span/coverage (bbox_span={span:.1f}%, coverage={cov:.1f}%)."
+                    if has_span
+                    else f"Abnormal frame coverage ({cov:.1f}%)."
+                ),
                 "fix": "Check for stray outlier geometry far from origin or adjust `--camera` / `--focal`.",
             })
         if clip > 2.5:
@@ -1057,15 +1050,22 @@ def _decorate_sheet(
         tw = len(meta_txt) * 6.8
     draw.text((12 + tw, H + top_h + 7), status, fill=status_col, font=f_meta)
 
-    # Subtle scale bar in bottom-left of Tile 1
+    # Scale bar with dark pill background in bottom-left of Tile 1 (legible on light & dark cycloramas)
     max_dim_mm = max(sz) if sz else 0.0
     if max_dim_mm > 0:
         bar_px = int(PW * 0.16)
-        bx0, by0 = 16, top_h + H - 18
+        bx0, by0 = 18, top_h + H - 20
+        label = f"max {max_dim_mm:.1f} mm"
+        try:
+            lw = draw.textlength(label, font=f_meta)
+        except Exception:
+            lw = len(label) * 6.8
+        pill_box = (bx0 - 8, by0 - 11, int(bx0 + bar_px + 8 + lw + 8), by0 + 11)
+        draw.rounded_rectangle(pill_box, radius=6, fill=(14, 16, 22), outline=(44, 52, 68), width=1)
         draw.line([(bx0, by0), (bx0 + bar_px, by0)], fill=(235, 240, 248), width=2)
         draw.line([(bx0, by0 - 4), (bx0, by0 + 4)], fill=(235, 240, 248), width=2)
         draw.line([(bx0 + bar_px, by0 - 4), (bx0 + bar_px, by0 + 4)], fill=(235, 240, 248), width=2)
-        draw.text((bx0 + bar_px + 8, by0 - 7), f"max {max_dim_mm:.1f} mm", fill=(215, 224, 238), font=f_meta)
+        draw.text((bx0 + bar_px + 8, by0 - 7), label, fill=(228, 234, 246), font=f_meta)
 
     return canvas
 
@@ -1220,36 +1220,35 @@ def render_pipeline(
 
 
 def run_build(args):
+    _require_deps()
+    if _m3d is None or _trimesh is None:
+        missing = [n for n, m in (("manifold3d", _m3d), ("trimesh", _trimesh)) if m is None]
+        raise RuntimeError(
+            f"Missing CAD kernel dependencies: {', '.join(missing)}. "
+            f"Install with `pip install {' '.join(missing)} numpy Pillow` or run `doctor`."
+        )
+    if SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, SCRIPT_DIR)
+    import cad_kernel
+
     os.makedirs(args.out_dir, exist_ok=True)
-    sculta_bin = ensure_sculta(upgrade=args.upgrade_runtime)
     ensure_raytracer()
 
     glb = os.path.join(args.out_dir, f"{args.stem}.glb")
-    quad = os.path.join(args.out_dir, f"{args.stem}_4view.png")
     svg = os.path.join(args.out_dir, f"{args.stem}_blueprint.svg")
     studio = os.path.join(args.out_dir, f"{args.stem}_studio_pbr.png")
     qa_json = args.json_out or os.path.join(args.out_dir, f"{args.stem}_qa.json")
     hero_png = args.hero_out or (os.path.join(args.out_dir, f"{args.stem}_hero.png") if args.preset == "hero" else None)
 
     t0 = time.perf_counter()
-    cmd = [
-        sculta_bin, "eval", "--strict", "--critique", "--scene",
-        "--out", glb, "--render", quad, "--view", "quad", "--draw", svg, args.script,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        sys.stderr.write("=== sculta-3d build FAILED ===\n")
-        if res.stdout:
-            sys.stderr.write("STDOUT:\n" + res.stdout + "\n")
-        if res.stderr:
-            sys.stderr.write("STDERR:\n" + res.stderr + "\n")
-        sys.exit(res.returncode)
-    cad_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    cad = cad_kernel.load_and_run_script(args.script)
+    cad_stats = cad.validate_all()
+    cad.export_glb(glb)
+    cad.export_blueprint_svg(svg, stem=args.stem)
 
     outputs: Dict[str, Any] = {
         "glb": glb,
         "studio_pbr": studio,
-        "quad_view": quad,
         "blueprint_svg": svg,
         "qa_json": qa_json,
     }
@@ -1258,27 +1257,29 @@ def run_build(args):
     if args.turnaround_out:
         outputs["turnaround_png"] = args.turnaround_out
 
-    # Multi-format export forwarding (stl, step, 3mf, obj, usdz, etc.)
+    # Multi-format export in millimeters via trimesh (.stl, .3mf, .obj)
     extra_fmts = [f.strip().lstrip(".").lower() for f in args.formats.split(",") if f.strip()]
     extra_fmts = [f for f in extra_fmts if f != "glb"]
-    if extra_fmts:
-        out_paths = [os.path.join(args.out_dir, f"{args.stem}.{ext}") for ext in extra_fmts]
-        conv = subprocess.run(
-            [sculta_bin, "convert", glb, "-o", ",".join(out_paths)],
-            capture_output=True, text=True,
-        )
-        if conv.returncode != 0:
-            # Fallback: re-eval per format if convert isn't supported for a specific target
-            for ext, op in zip(extra_fmts, out_paths):
-                r2 = subprocess.run([sculta_bin, "eval", "--strict", "--scene", "--out", op, args.script], capture_output=True, text=True)
-                if r2.returncode == 0 and os.path.exists(op):
-                    outputs[ext] = op
-                else:
-                    sys.stderr.write(f"WARNING: Could not export .{ext}: {r2.stderr.strip()}\n")
-        else:
-            for ext, op in zip(extra_fmts, out_paths):
-                if os.path.exists(op):
-                    outputs[ext] = op
+    export_warnings: List[str] = []
+    for ext in extra_fmts:
+        if ext == "step":
+            export_warnings.append(
+                "Native B-rep .step export is not included in the manifold3d Tier 1 kernel "
+                "(optional follow-up: install build123d/OCP for native STEP)."
+            )
+            sys.stderr.write(f"WARNING: {export_warnings[-1]}\n")
+            continue
+        out_path = os.path.join(args.out_dir, f"{args.stem}.{ext}")
+        try:
+            cad.export_cad_mesh(out_path, ext)
+            if os.path.exists(out_path):
+                outputs[ext] = out_path
+        except Exception as exc:
+            msg = f"Could not export .{ext}: {exc}"
+            export_warnings.append(msg)
+            sys.stderr.write(f"WARNING: {msg}\n")
+
+    cad_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
     qa = render_pipeline(
         input_path=glb,
@@ -1301,13 +1302,19 @@ def run_build(args):
         stem=args.stem,
         fail_on_qa=False,
     )
+    if export_warnings:
+        qa.setdefault("warnings", []).extend(export_warnings)
     qa["cad_ms"] = cad_ms
+    qa["cad_kernel"] = {
+        "engine": "manifold3d+trimesh",
+        "units": cad.units,
+        "parts": cad_stats,
+        "checks": cad.checks,
+    }
     qa["outputs"] = {k: {"path": v, "bytes": os.path.getsize(v) if os.path.exists(v) else 0} for k, v in outputs.items()}
     with open(qa_json, "w", encoding="utf-8") as f:
         json.dump(qa, f, indent=2)
 
-    if res.stdout.strip():
-        print(res.stdout.strip())
     print(json.dumps(qa, indent=2))
 
     if args.fail_on_qa and not qa["pass"]:
@@ -1363,25 +1370,41 @@ def run_doctor():
         except Exception as exc:
             return {"ok": False, "path": bin_path, "detail": str(exc)}
 
+    def pkg_version(mod, dist_name: str):
+        if mod is None:
+            return {"ok": False, "version": None}
+        ver = getattr(mod, "__version__", None)
+        if not ver:
+            try:
+                import importlib.metadata as _im
+                ver = _im.version(dist_name)
+            except Exception:
+                ver = "installed"
+        return {"ok": True, "version": str(ver)}
+
     report["checks"]["g++"] = ver_cmd(shutil.which("g++") or shutil.which("clang++"))
-    report["checks"]["node"] = ver_cmd(shutil.which("node"))
-    report["checks"]["npm"] = ver_cmd(shutil.which("npm"))
-    report["checks"]["sculta-3d"] = ver_cmd(SCULTA_BIN if os.path.exists(SCULTA_BIN) else shutil.which("sculta-3d"))
-    report["checks"]["blender_optional"] = ver_cmd(find_blender())
-    report["checks"]["numpy"] = {"ok": np is not None, "version": getattr(np, "__version__", None)}
-    report["checks"]["Pillow"] = {"ok": Image is not None, "version": getattr(Image, "__version__", None)}
+    report["checks"]["numpy"] = pkg_version(np, "numpy")
+    report["checks"]["Pillow"] = pkg_version(Image, "Pillow")
+    report["checks"]["manifold3d"] = pkg_version(_m3d, "manifold3d")
+    report["checks"]["trimesh"] = pkg_version(_trimesh, "trimesh")
     report["checks"]["rt_binary_cached"] = {"ok": os.path.exists(RT_BIN), "path": RT_BIN}
+    report["checks"]["blender_optional"] = ver_cmd(find_blender())
 
     core_ok = (
         report["checks"]["g++"]["ok"]
         and report["checks"]["numpy"]["ok"]
         and report["checks"]["Pillow"]["ok"]
     )
+    cad_ok = (
+        core_ok
+        and report["checks"]["manifold3d"]["ok"]
+        and report["checks"]["trimesh"]["ok"]
+    )
     report["tier1_render_ready"] = core_ok
-    report["tier1_cad_ready"] = core_ok and (report["checks"]["node"]["ok"] or report["checks"]["sculta-3d"]["ok"])
+    report["tier1_cad_ready"] = cad_ok
     report["tier2_blender_ready"] = core_ok and report["checks"]["blender_optional"]["ok"]
     print(json.dumps(report, indent=2))
-    sys.exit(0 if core_ok else 1)
+    sys.exit(0 if cad_ok else 1)
 
 
 def _add_render_flags(p: argparse.ArgumentParser):
@@ -1404,18 +1427,17 @@ def _add_render_flags(p: argparse.ArgumentParser):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Blend It v3.0 — AI-First 3D CAD, Spatial QA & Studio Path Tracer")
+    ap = argparse.ArgumentParser(description="Blend It v3.0 Standalone — AI-First 3D CAD, Spatial QA & Studio Path Tracer")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Check compiler, Python deps, Sculta runtime, and optional Blender")
+    p_doc = sub.add_parser("doctor", help="Check compiler, Python CAD deps (manifold3d/trimesh/numpy/Pillow), and optional Blender")
     p_doc.set_defaults(func=lambda _a: run_doctor())
 
-    p_build = sub.add_parser("build", help="Compile .sculta CAD script, export formats, render & run Spatial QA")
-    p_build.add_argument("script", help="Path to .sculta script")
+    p_build = sub.add_parser("build", help="Run standalone .blendit.py CAD script, export formats, blueprint SVG, render & run Spatial QA")
+    p_build.add_argument("script", help="Path to .blendit.py script defining build(cad)")
     p_build.add_argument("--out-dir", required=True)
     p_build.add_argument("--stem", default="model")
-    p_build.add_argument("--formats", default="glb", help="Comma-separated export formats (e.g. glb,stl,step,3mf)")
-    p_build.add_argument("--upgrade-runtime", action="store_true", help="Reinstall/upgrade cached sculta-3d")
+    p_build.add_argument("--formats", default="glb", help="Comma-separated export formats (glb,stl,3mf,obj)")
     _add_render_flags(p_build)
     p_build.set_defaults(func=run_build)
 
