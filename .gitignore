@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.o
+*.out
+*.ppm
+*.bin
+out/
+dist/
+.aether3d-runtime/
+node_modules/
+.DS_Store
