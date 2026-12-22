@@ -28,20 +28,18 @@ jobs:
 
       - name: Syntax check Python scripts
         run: |
-          python3 -m py_compile scripts/cad_kernel.py scripts/aether3d_build.py scripts/blender_bridge.py evals/run_eval.py
-          python3 -m py_compile tests/test_cad_kernel.py tests/test_glb_and_spatial.py tests/test_raytracer_e2e.py tests/test_blender_bridge.py
+          python3 -m py_compile scripts/cad_kernel.py scripts/aether3d_build.py scripts/blender_bridge.py scripts/blender_modules/*.py evals/run_eval.py
+          python3 -m py_compile tests/test_cad_kernel.py tests/test_glb_and_spatial.py tests/test_raytracer_e2e.py tests/test_cloth_and_tier2.py tests/test_blender_bridge.py
 
-      - name: Strict C++17 compile (-Wall -Wextra -Wpedantic -Werror)
+      - name: Strict C++17 compile (path tracer + XPBD cloth sim)
         run: |
-          g++ -O3 -fno-math-errno -fno-trapping-math -std=c++17 -pthread \
-            -Wall -Wextra -Wpedantic -Werror \
-            scripts/aether3d_rt.cpp -o /tmp/aether3d_rt_ci
+          g++ -O3 -fno-math-errno -fno-trapping-math -std=c++17 -pthread -Wall -Wextra -Wpedantic -Werror scripts/aether3d_rt.cpp -o /tmp/aether3d_rt_ci
+          g++ -O3 -fno-math-errno -fno-trapping-math -std=c++17 -pthread -Wall -Wextra -Wpedantic -Werror scripts/cloth_sim.cpp -o /tmp/cloth_sim_ci
 
       - name: Sanitizer C++17 compile (ASan + UBSan)
         run: |
-          g++ -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c++17 -pthread \
-            -Wall -Wextra -Wpedantic -Werror \
-            scripts/aether3d_rt.cpp -o /tmp/aether3d_rt_san_ci
+          g++ -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c++17 -pthread -Wall -Wextra -Wpedantic -Werror scripts/aether3d_rt.cpp -o /tmp/aether3d_rt_san_ci
+          g++ -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=c++17 -pthread -Wall -Wextra -Wpedantic -Werror scripts/cloth_sim.cpp -o /tmp/cloth_sim_san_ci
 
       - name: Doctor self-check
         run: python3 scripts/aether3d_build.py doctor
@@ -54,6 +52,9 @@ jobs:
 
       - name: Run C++17 Raytracer E2E + ASan/UBSan sanitizer tests
         run: BLEND_IT_RUN_SANITIZER=1 python3 tests/test_raytracer_e2e.py
+
+      - name: Run XPBD Cloth & Tier 2 Modular Suite tests (ASan/UBSan)
+        run: BLEND_IT_RUN_SANITIZER=1 python3 tests/test_cloth_and_tier2.py
 
       - name: Run Blender Bridge recipe & schema tests
         run: python3 tests/test_blender_bridge.py

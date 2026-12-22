@@ -70,5 +70,5 @@ Every `build` and `render --json-out` call emits a machine-readable **Spatial Tr
 | `E_BACKFACE` | `backface_pixel_pct > 0.25%` on single-sided solids | Fix inverted winding, negative-scale transforms, or verify watertightness via `cad.validate_all()`. |
 | `E_INTERPENETRATION` | Actual 3D triangle penetration between two named parts | Read `bbox_min_mm`/`bbox_max_mm` of both parts and offset by exact overlap + `0.25 mm` clearance, or boolean-cut a mating pocket. |
 | `E_FLOATING_PART` | Part is `> 2.0 mm` above floor AND `> 2.0 mm` away from all other parts | Seat part with `solid.on(base)`, `solid.align_z0(0.0)`, or `"snap_to_floor": true` in `.scene.json`. |
-| `E_OUT_OF_FRAME` | `frame_coverage_pct < 12%` or `> 95%` | Remove stray distant geometry (check per-part `centroid_mm`) or adjust `--focal` / `--camera`. |
+| `E_OUT_OF_FRAME` | `bbox_span_pct < 25%` or `> 97%` or `frame_coverage_pct < 3%` | Remove stray distant geometry (check per-part `centroid_mm`) or adjust `--focal` / `--camera`. |
 | `E_SPECULAR_CLIP` | `specular_clip_pct > 2.5%` | Reduce dielectric baseColor below `0.85` or switch to `--lighting studio_soft`. |

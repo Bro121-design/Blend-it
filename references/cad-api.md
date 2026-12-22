@@ -30,7 +30,7 @@ def build(cad):
 | `cad.torus(major_r, minor_r, segs=48, rings=24, center=True, z0=None, at=None)` | Requires `major_r > minor_r > 0` | Centered at `(0, 0, 0)` |
 | `cad.pipe(outer_r, inner_r, h, segs=48, center=False, z0=0.0, at=None)` | Clean annulus extrusion | Centered XY, bottom at `z0=0` |
 | `cad.extrude2d(profile, h, holes=None, divisions=0, twist_deg=0.0, scale_top=(1,1), z0=0.0)` | 2D contour or `CrossSection` + optional hole polygons | Bottom at `z0=0` |
-| `cad.revolve(profile_rz, segs=64, degrees=360.0, z0=None, at=None)` | Closed `(radius, z)` profile (`r >= 0`) around Z | Profile Z |
+| `cad.revolve(profile_rz, segs=64, degrees=360.0, smooth=False, steps_per_seg=6, z0=None)` | Closed `(radius, z)` profile (`r >= 0`) around Z; optional corner-preserving Catmull-Rom smoothing | Profile Z |
 | `cad.gear(teeth, module=2.0, h=10.0, bore=0.0, pressure_angle_deg=20.0, backlash=0.08, z0=0.0)` | True involute spur gear (`pitch_r = module * teeth / 2`) | Centered XY, bottom at `z0=0` |
 | `cad.thread(minor_r, major_r, pitch, turns, segs_per_turn=32, lead_in=True, z0=0.0)` | Watertight helical ISO-style external thread solid | Centered XY, bottom at `z0=0` |
 | `cad.shell(solid, wall, open_top=True, open_bottom=False, segs=32)` | Uniform wall hollowing for prismatic/vertical-walled solids | Preserves outer bbox |

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Blend It v3.0 Standalone — Unified Dual-Tier AI-First 3D CAD, Spatial QA & Studio Path Tracing Runner.
+"""Blend It v4.0 Standalone — Unified Dual-Tier AI-First 3D CAD, XPBD Cloth, Spatial QA & Path Tracing Runner.
 
 Tier 1 (Zero-GPU, zero Node.js/npm, zero Blender required):
   - Standalone Python CAD kernel (`scripts/cad_kernel.py`: manifold3d + trimesh + SVG blueprints)
+  - Compiled C++17 XPBD Cloth Simulator (`scripts/cloth_sim.cpp`)
   - Hardened GLB 2.0 parser + A3DM v2 packer + Per-Part Spatial Truth JSON
   - Compiled C++17 Monte Carlo Path Tracer + À-Trous Denoiser + AgX + Cutaway
 
 Tier 2 (Optional `--backend blender`):
-  - Headless Blender Cycles CPU + OpenImageDenoise + AgX + Bevel Shader + SubD/Modifier DSL
+  - Modular 7-plugin headless Blender suite (`scripts/blender_modules/`)
 """
 
 import argparse
@@ -46,11 +47,16 @@ except ImportError:
     _trimesh = None
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 RT_SRC = os.path.join(SCRIPT_DIR, "aether3d_rt.cpp")
+CLOTH_SRC = os.path.join(SCRIPT_DIR, "cloth_sim.cpp")
 BLENDER_BRIDGE = os.path.join(SCRIPT_DIR, "blender_bridge.py")
 RUNTIME_DIR = os.path.expanduser("~/.aether3d-runtime")
 RT_BIN = os.path.join(RUNTIME_DIR, "aether3d_rt")
 RT_STAMP = os.path.join(RUNTIME_DIR, "aether3d_rt.sha256")
+CLOTH_BIN = os.path.join(RUNTIME_DIR, "cloth_sim")
+CLOTH_STAMP = os.path.join(RUNTIME_DIR, "cloth_sim.sha256")
 
 A3DM_MAGIC = b"A3DM"
 A3DM_VERSION = 2
@@ -109,20 +115,20 @@ def _load_mono_font(size: int = 12):
     return _load_font(size)
 
 
-def ensure_raytracer(force_rebuild: bool = False) -> str:
+def _ensure_cpp_binary(src_path: str, bin_path: str, stamp_path: str, force_rebuild: bool = False) -> str:
     os.makedirs(RUNTIME_DIR, exist_ok=True)
-    with open(RT_SRC, "rb") as f:
+    with open(src_path, "rb") as f:
         src_bytes = f.read()
 
     # Deterministic, IEEE-safe optimization flags (no -ffast-math!)
     base_flags = ["-O3", "-fno-math-errno", "-fno-trapping-math", "-std=c++17", "-pthread"]
     stamp_key = hashlib.sha256(src_bytes + (" ".join(base_flags)).encode("utf-8")).hexdigest()
 
-    if not force_rebuild and os.path.exists(RT_BIN) and os.path.exists(RT_STAMP):
+    if not force_rebuild and os.path.exists(bin_path) and os.path.exists(stamp_path):
         try:
-            with open(RT_STAMP, "r", encoding="utf-8") as f:
+            with open(stamp_path, "r", encoding="utf-8") as f:
                 if f.read().strip() == stamp_key:
-                    return RT_BIN
+                    return bin_path
         except OSError:
             pass
 
@@ -130,9 +136,9 @@ def ensure_raytracer(force_rebuild: bool = False) -> str:
     if not gxx:
         raise RuntimeError("No C++17 compiler (`g++` or `clang++`) found on PATH. Run `doctor` for details.")
 
-    tmp_bin = os.path.join(RUNTIME_DIR, f".aether3d_rt.{os.getpid()}.tmp")
-    cmd_native = [gxx] + base_flags + ["-march=native", RT_SRC, "-o", tmp_bin]
-    cmd_portable = [gxx] + base_flags + [RT_SRC, "-o", tmp_bin]
+    tmp_bin = f"{bin_path}.{os.getpid()}.tmp"
+    cmd_native = [gxx] + base_flags + ["-march=native", src_path, "-o", tmp_bin]
+    cmd_portable = [gxx] + base_flags + [src_path, "-o", tmp_bin]
 
     res = subprocess.run(cmd_native, capture_output=True, text=True)
     if res.returncode != 0:
@@ -140,12 +146,20 @@ def ensure_raytracer(force_rebuild: bool = False) -> str:
     if res.returncode != 0:
         if os.path.exists(tmp_bin):
             os.remove(tmp_bin)
-        raise RuntimeError(f"Failed to compile aether3d_rt.cpp:\n{res.stderr}\n{res.stdout}")
+        raise RuntimeError(f"Failed to compile {os.path.basename(src_path)}:\n{res.stderr}\n{res.stdout}")
 
-    os.replace(tmp_bin, RT_BIN)
-    with open(RT_STAMP, "w", encoding="utf-8") as f:
+    os.replace(tmp_bin, bin_path)
+    with open(stamp_path, "w", encoding="utf-8") as f:
         f.write(stamp_key + "\n")
-    return RT_BIN
+    return bin_path
+
+
+def ensure_raytracer(force_rebuild: bool = False) -> str:
+    return _ensure_cpp_binary(RT_SRC, RT_BIN, RT_STAMP, force_rebuild=force_rebuild)
+
+
+def ensure_cloth_sim(force_rebuild: bool = False) -> str:
+    return _ensure_cpp_binary(CLOTH_SRC, CLOTH_BIN, CLOTH_STAMP, force_rebuild=force_rebuild)
 
 
 def find_blender() -> Optional[str]:
@@ -749,12 +763,27 @@ def _detect_part_interpenetration(tris_a: "np.ndarray", tris_b: "np.ndarray", ma
             if checks >= max_checks:
                 break
 
-    # 2. Strict interior containment test (catches coplanar-face overlapping solids & fully nested solids)
+    def _is_closed_mesh(tris: "np.ndarray") -> bool:
+        if len(tris) < 4:
+            return False
+        q = np.round(tris * 1e4).astype(np.int64)
+        edge_counts: Dict[Tuple[Tuple[int, int, int], Tuple[int, int, int]], int] = {}
+        for t in q:
+            p0, p1, p2 = tuple(t[0]), tuple(t[1]), tuple(t[2])
+            for u, v in ((p0, p1), (p1, p2), (p2, p0)):
+                k = (u, v) if u <= v else (v, u)
+                edge_counts[k] = edge_counts.get(k, 0) + 1
+        return all(c >= 2 for c in edge_counts.values())
+
+    # 2. Strict interior containment test (only mathematically valid against CLOSED solids, never open cloth sheets)
     eps = max(float(np.linalg.norm(ov_max - ov_min)) * 1e-4, 1e-6)
-    for src_sub, dst_full, dst_min, dst_max in (
-        (sub_b, tris_a, min_a, max_a),
-        (sub_a, tris_b, min_b, max_b),
+    closed_a, closed_b = _is_closed_mesh(tris_a), _is_closed_mesh(tris_b)
+    for src_sub, dst_full, dst_min, dst_max, dst_closed in (
+        (sub_b, tris_a, min_a, max_a, closed_a),
+        (sub_a, tris_b, min_b, max_b, closed_b),
     ):
+        if not dst_closed:
+            continue
         centroids = src_sub.mean(axis=1)
         inside_box = np.all((centroids > dst_min + eps) & (centroids < dst_max - eps), axis=1)
         cands = centroids[inside_box]
@@ -1321,6 +1350,209 @@ def run_build(args):
         sys.exit(2)
 
 
+def _read_clth_v1(clth_path: str):
+    with open(clth_path, "rb") as f:
+        data = f.read()
+    if len(data) < 16 or data[:4] != b"CLTH":
+        raise ValueError(f"Invalid CLTH binary: {clth_path}")
+    ver, nv, nt = struct.unpack_from("<III", data, 4)
+    if ver != 1:
+        raise ValueError(f"Unsupported CLTH version {ver}")
+    verts = np.frombuffer(data, dtype="<f4", count=nv * 8, offset=16).reshape((nv, 8)).copy()
+    tris = np.frombuffer(data, dtype="<u4", count=nt * 3, offset=16 + nv * 32).reshape((nt, 3)).copy()
+    return verts[:, 0:3], verts[:, 3:6], verts[:, 6:8], tris
+
+
+def _export_meshes_to_glb(parts: List[Dict[str, Any]], glb_out: str):
+    bin_buf = bytearray()
+    bvs, accs, meshes, nodes, mats = [], [], [], [], []
+
+    def add_bv(raw: bytes) -> int:
+        while len(bin_buf) % 4 != 0:
+            bin_buf.append(0)
+        off = len(bin_buf)
+        bin_buf.extend(raw)
+        bvs.append({"buffer": 0, "byteOffset": off, "byteLength": len(raw)})
+        return len(bvs) - 1
+
+    for i, part in enumerate(parts):
+        pos = np.ascontiguousarray(part["pos"], "<f4")
+        nrm = np.ascontiguousarray(part["nrm"], "<f4")
+        uvs = np.ascontiguousarray(part["uvs"], "<f4")
+        tri = np.ascontiguousarray(part["tri"].reshape(-1), "<u4")
+        ap = len(accs)
+        accs.append({"bufferView": add_bv(pos.tobytes()), "componentType": 5126, "count": len(pos), "type": "VEC3",
+                     "min": [float(v) for v in pos.min(axis=0)], "max": [float(v) for v in pos.max(axis=0)]})
+        an = len(accs)
+        accs.append({"bufferView": add_bv(nrm.tobytes()), "componentType": 5126, "count": len(nrm), "type": "VEC3"})
+        au = len(accs)
+        accs.append({"bufferView": add_bv(uvs.tobytes()), "componentType": 5126, "count": len(uvs), "type": "VEC2"})
+        ai = len(accs)
+        accs.append({"bufferView": add_bv(tri.tobytes()), "componentType": 5125, "count": len(tri), "type": "SCALAR"})
+        m = part["material"]
+        mats.append({
+            "name": f"mat_{part['name']}",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [float(c) for c in m.get("baseColor", [0.72, 0.72, 0.75, 1.0])],
+                "metallicFactor": float(m.get("metallic", 0.0)),
+                "roughnessFactor": float(m.get("roughness", 0.75)),
+            },
+            "doubleSided": bool(m.get("doubleSided", False)),
+        })
+        meshes.append({"name": part["name"], "primitives": [{"attributes": {"POSITION": ap, "NORMAL": an, "TEXCOORD_0": au}, "indices": ai, "material": i}]})
+        nodes.append({"name": part["name"], "mesh": i})
+
+    gltf = {
+        "asset": {"version": "2.0", "generator": "Blend It v4.0 Standalone"},
+        "scene": 0,
+        "scenes": [{"nodes": list(range(len(nodes)))}],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": mats,
+        "accessors": accs,
+        "bufferViews": bvs,
+        "buffers": [{"byteLength": len(bin_buf)}],
+    }
+    jb = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(jb) % 4 != 0:
+        jb += b" "
+    while len(bin_buf) % 4 != 0:
+        bin_buf.append(0)
+    os.makedirs(os.path.dirname(os.path.abspath(glb_out)), exist_ok=True)
+    with open(glb_out, "wb") as f:
+        f.write(struct.pack("<III", GLTF_MAGIC, 2, 12 + 8 + len(jb) + 8 + len(bin_buf)))
+        f.write(struct.pack("<II", len(jb), GLTF_CHUNK_JSON))
+        f.write(jb)
+        f.write(struct.pack("<II", len(bin_buf), GLTF_CHUNK_BIN))
+        f.write(bin_buf)
+
+
+FABRIC_VISUAL_PRESETS = {
+    "cotton": {"baseColor": [0.76, 0.72, 0.65, 1.0], "metallic": 0.0, "roughness": 0.84, "doubleSided": True},
+    "silk": {"baseColor": [0.68, 0.14, 0.18, 1.0], "metallic": 0.0, "roughness": 0.34, "doubleSided": True},
+    "denim": {"baseColor": [0.11, 0.18, 0.32, 1.0], "metallic": 0.0, "roughness": 0.88, "doubleSided": True},
+    "leather": {"baseColor": [0.24, 0.13, 0.08, 1.0], "metallic": 0.0, "roughness": 0.42, "doubleSided": True},
+    "velvet": {"baseColor": [0.16, 0.07, 0.24, 1.0], "metallic": 0.0, "roughness": 0.78, "doubleSided": True},
+}
+
+
+def run_cloth(args):
+    _require_deps()
+    with open(args.spec, "r", encoding="utf-8") as f:
+        spec = json.load(f)
+    os.makedirs(args.out_dir, exist_ok=True)
+    glb = os.path.join(args.out_dir, f"{args.stem}.glb")
+    studio = os.path.join(args.out_dir, f"{args.stem}_studio_pbr.png")
+    qa_json = args.json_out or os.path.join(args.out_dir, f"{args.stem}_qa.json")
+    hero_png = args.hero_out or (os.path.join(args.out_dir, f"{args.stem}_hero.png") if args.preset == "hero" else None)
+
+    use_blender = (args.backend == "blender") or (args.backend == "auto" and find_blender() is not None and spec.get("prefer_blender", False))
+    if use_blender:
+        b_bin = find_blender()
+        if not b_bin:
+            raise RuntimeError("`--backend blender` requested, but `blender` was not found.")
+        b_cmd = [
+            b_bin, "--background", "--python", BLENDER_BRIDGE, "--",
+            "cloth", "--spec", args.spec, "--out-glb", glb,
+            "--preset", args.preset, "--lighting", args.lighting, "--engine", args.engine,
+        ]
+        if hero_png:
+            b_cmd += ["--out-render", hero_png]
+        res = subprocess.run(b_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Blender cloth failed:\n{res.stderr}")
+        sim_stats = {"engine": "blender_cloth", "frames": spec.get("frames", 60)}
+    else:
+        cloth_bin = ensure_cloth_sim()
+        ensure_raytracer()
+        with tempfile.TemporaryDirectory(prefix="blend_it_cloth_") as td:
+            clth_out = os.path.join(td, "cloth.clth")
+            stats_path = os.path.join(td, "cloth_stats.json")
+            cmd = [
+                cloth_bin, "--out", clth_out, "--stats-out", stats_path,
+                "--preset", str(spec.get("preset", "cotton")),
+                "--width", str(spec.get("width_m", 0.26)),
+                "--depth", str(spec.get("depth_m", spec.get("width_m", 0.26))),
+                "--nx", str(spec.get("nx", spec.get("subdivisions", 34))),
+                "--ny", str(spec.get("ny", spec.get("subdivisions", 34))),
+                "--plane", str(spec.get("plane", "xz")),
+                "--pin", str(spec.get("pin", "none")),
+                "--steps", str(spec.get("steps", 110)),
+                "--substeps", str(spec.get("substeps", 8)),
+                "--thickness", str(spec.get("thickness_m", 0.0025)),
+                "--self-collide", "1" if spec.get("self_collision", True) else "0",
+            ]
+            if "wind" in spec:
+                w = spec["wind"]
+                cmd += ["--wind", f"{w[0]},{w[1]},{w[2]}"]
+            collider_parts = []
+            c_glb = spec.get("collider_glb")
+            if c_glb:
+                if not os.path.isabs(c_glb):
+                    c_glb = os.path.join(os.path.dirname(os.path.abspath(args.spec)), c_glb)
+                c_scene = parse_glb_scene(c_glb)
+                c_bin = os.path.join(td, "collider.a3dm")
+                write_a3dm_v2(c_scene, c_bin)
+                cmd += ["--collider", c_bin]
+                if c_scene["parts"]:
+                    all_min = np.min([p["bbox_min"] for p in c_scene["parts"]], axis=0)
+                    all_max = np.max([p["bbox_max"] for p in c_scene["parts"]], axis=0)
+                    cmd += [
+                        "--center", f"{float(spec.get('center_x', 0.5 * (all_min[0] + all_max[0])))},{float(spec.get('center_z', 0.5 * (all_min[2] + all_max[2])))}",
+                        "--height", str(float(spec.get("height_m", all_max[1] + 0.025))),
+                        "--floor-y", str(float(all_min[1])),
+                    ]
+                    for p in c_scene["parts"]:
+                        v = p["tris_xyz"].reshape((-1, 3))
+                        fn = np.cross(p["tris_xyz"][:, 1] - p["tris_xyz"][:, 0], p["tris_xyz"][:, 2] - p["tris_xyz"][:, 0])
+                        fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-8)
+                        mat0 = c_scene["materials"][min(p["part_id"], len(c_scene["materials"]) - 1)]
+                        collider_parts.append({
+                            "name": p["name"], "pos": v, "nrm": np.repeat(fn, 3, axis=0),
+                            "uvs": np.zeros((len(v), 2), np.float32),
+                            "tri": np.arange(len(v), dtype=np.uint32).reshape((-1, 3)),
+                            "material": {
+                                "baseColor": mat0["baseColor"], "metallic": mat0["metallic"],
+                                "roughness": mat0["roughness"], "doubleSided": bool(mat0["flags"] & 1),
+                            },
+                        })
+            else:
+                cmd += ["--height", str(spec.get("height_m", 0.16))]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"Tier 1 cloth_sim failed:\n{res.stderr}")
+            c_pos, c_nrm, c_uvs, c_tri = _read_clth_v1(clth_out)
+            with open(stats_path, "r", encoding="utf-8") as sf:
+                sim_stats = json.load(sf)
+            sim_stats["engine"] = "cpp_xpbd"
+            fmat = dict(FABRIC_VISUAL_PRESETS.get(spec.get("preset", "cotton"), FABRIC_VISUAL_PRESETS["cotton"]))
+            if isinstance(spec.get("material"), dict):
+                fmat.update(spec["material"])
+            fmat["doubleSided"] = True
+            _export_meshes_to_glb(
+                collider_parts + [{"name": spec.get("name", "draped_cloth"), "pos": c_pos, "nrm": c_nrm, "uvs": c_uvs, "tri": c_tri, "material": fmat}],
+                glb,
+            )
+
+    qa = render_pipeline(
+        input_path=glb, out_png=studio, mode=args.mode, preset=args.preset,
+        lighting=args.lighting, hdr=args.hdr, camera=args.camera, focal=args.focal,
+        dof=args.dof, clip_plane=args.clip_plane, diag_mode=args.diag_mode,
+        spp=args.spp, size=args.size, hero_out=hero_png if not use_blender else None,
+        turnaround_out=args.turnaround_out, json_out=qa_json, backend="cpp",
+        stem=args.stem, fail_on_qa=False,
+    )
+    qa["cloth_sim"] = sim_stats
+    qa["outputs"] = {"glb": glb, "studio_pbr": studio, "qa_json": qa_json}
+    if hero_png:
+        qa["outputs"]["hero_png"] = hero_png
+    with open(qa_json, "w", encoding="utf-8") as f:
+        json.dump(qa, f, indent=2)
+    print(json.dumps(qa, indent=2))
+    if args.fail_on_qa and not qa["pass"]:
+        sys.exit(2)
+
+
 def run_model_blender(args):
     b_bin = find_blender()
     if not b_bin:
@@ -1334,8 +1566,10 @@ def run_model_blender(args):
     cmd = [
         b_bin, "--background", "--python", BLENDER_BRIDGE, "--",
         "model", "--recipe", args.recipe, "--out-glb", glb, "--out-render", hero_png,
-        "--preset", args.preset, "--lighting", args.lighting,
+        "--preset", args.preset, "--lighting", args.lighting, "--engine", args.engine,
     ]
+    if args.out_video:
+        cmd += ["--out-video", args.out_video]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(f"Blender modeling recipe failed:\n{res.stderr}\n{res.stdout}\n")
@@ -1356,6 +1590,26 @@ def run_model_blender(args):
     with open(qa_json, "w", encoding="utf-8") as f:
         json.dump(qa, f, indent=2)
     print(json.dumps(qa, indent=2))
+
+
+def run_exec_bpy(args):
+    b_bin = find_blender()
+    if not b_bin:
+        raise RuntimeError("`exec-bpy` requires Blender on PATH (or BLEND_IT_BLENDER env var).")
+    os.makedirs(args.out_dir, exist_ok=True)
+    glb, studio, hero_png, qa_json = [os.path.join(args.out_dir, f"{args.stem}{s}") for s in (".glb", "_studio_pbr.png", "_hero.png", "_qa.json")]
+    res = subprocess.run(
+        [
+            b_bin, "--background", "--python", BLENDER_BRIDGE, "--",
+            "exec-bpy", "--script", args.script, "--out-glb", glb, "--out-render", hero_png,
+            "--preset", args.preset, "--lighting", args.lighting, "--engine", args.engine,
+        ],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        sys.stderr.write(f"Blender exec-bpy failed:\n{res.stderr}\n{res.stdout}\n")
+        sys.exit(res.returncode)
+    print(json.dumps(render_pipeline(input_path=glb, out_png=studio, mode="sheet", preset="draft", json_out=qa_json, stem=args.stem), indent=2))
 
 
 def run_doctor():
@@ -1388,6 +1642,7 @@ def run_doctor():
     report["checks"]["manifold3d"] = pkg_version(_m3d, "manifold3d")
     report["checks"]["trimesh"] = pkg_version(_trimesh, "trimesh")
     report["checks"]["rt_binary_cached"] = {"ok": os.path.exists(RT_BIN), "path": RT_BIN}
+    report["checks"]["cloth_binary_cached"] = {"ok": os.path.exists(CLOTH_BIN), "path": CLOTH_BIN}
     report["checks"]["blender_optional"] = ver_cmd(find_blender())
 
     core_ok = (
@@ -1401,6 +1656,7 @@ def run_doctor():
         and report["checks"]["trimesh"]["ok"]
     )
     report["tier1_render_ready"] = core_ok
+    report["tier1_render_and_cloth_ready"] = core_ok
     report["tier1_cad_ready"] = cad_ok
     report["tier2_blender_ready"] = core_ok and report["checks"]["blender_optional"]["ok"]
     print(json.dumps(report, indent=2))
@@ -1423,14 +1679,15 @@ def _add_render_flags(p: argparse.ArgumentParser):
     p.add_argument("--turnaround-out", default=None, help="Optional 4-angle turnaround PNG output")
     p.add_argument("--json-out", default=None, help="Write Spatial Truth & QA JSON report")
     p.add_argument("--backend", choices=["auto", "cpp", "blender"], default="cpp")
+    p.add_argument("--engine", choices=["cycles", "eevee", "workbench"], default="cycles")
     p.add_argument("--fail-on-qa", action="store_true", help="Exit non-zero if any E_* QA gate fails")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Blend It v3.0 Standalone — AI-First 3D CAD, Spatial QA & Studio Path Tracer")
+    ap = argparse.ArgumentParser(description="Blend It v4.0 Standalone — AI-First 3D CAD, XPBD Cloth, Spatial QA & Studio Path Tracer")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Check compiler, Python CAD deps (manifold3d/trimesh/numpy/Pillow), and optional Blender")
+    p_doc = sub.add_parser("doctor", help="Check compiler, Python CAD deps (manifold3d/trimesh/numpy/Pillow), cloth sim, and optional Blender")
     p_doc.set_defaults(func=lambda _a: run_doctor())
 
     p_build = sub.add_parser("build", help="Run standalone .blendit.py CAD script, export formats, blueprint SVG, render & run Spatial QA")
@@ -1440,6 +1697,13 @@ def main():
     p_build.add_argument("--formats", default="glb", help="Comma-separated export formats (glb,stl,3mf,obj)")
     _add_render_flags(p_build)
     p_build.set_defaults(func=run_build)
+
+    p_cloth = sub.add_parser("cloth", help="Simulate XPBD cloth draping (.cloth.json) via C++17 Tier 1 or Blender Tier 2")
+    p_cloth.add_argument("spec", help="Path to .cloth.json specification")
+    p_cloth.add_argument("--out-dir", required=True)
+    p_cloth.add_argument("--stem", default="cloth_drape")
+    _add_render_flags(p_cloth)
+    p_cloth.set_defaults(func=run_cloth)
 
     p_ren = sub.add_parser("render", help="Path-trace any .glb or .scene.json into AI inspection sheet / hero PNG")
     p_ren.add_argument("input", help="Path to .glb or .scene.json")
@@ -1454,16 +1718,27 @@ def main():
         backend=a.backend, stem=a.stem, fail_on_qa=a.fail_on_qa,
     ), indent=2)))
 
-    p_bl = sub.add_parser("model-blender", help="Run declarative SubD/Modifier Blender JSON recipe -> .glb + Cycles + QA")
+    p_bl = sub.add_parser("model-blender", help="Run declarative SubD/Modifier/GeoNodes/Physics Blender JSON recipe -> .glb + Cycles + QA")
     p_bl.add_argument("recipe", help="Path to .blender.json recipe")
     p_bl.add_argument("--out-dir", required=True)
     p_bl.add_argument("--stem", default="model")
     p_bl.add_argument("--preset", choices=["draft", "studio", "hero"], default="studio")
     p_bl.add_argument("--lighting", choices=["studio_soft", "studio_dark", "daylight", "rim_dramatic"], default="studio_soft")
+    p_bl.add_argument("--engine", choices=["cycles", "eevee", "workbench"], default="cycles")
     p_bl.add_argument("--hero-out", default=None)
+    p_bl.add_argument("--out-video", default=None)
     p_bl.add_argument("--json-out", default=None)
     p_bl.add_argument("--fail-on-qa", action="store_true")
     p_bl.set_defaults(func=run_model_blender)
+
+    p_ex = sub.add_parser("exec-bpy", help="Run managed bpy Python script in headless Blender -> .glb + hero render + QA")
+    p_ex.add_argument("script", help="Path to .py script using bpy")
+    p_ex.add_argument("--out-dir", required=True)
+    p_ex.add_argument("--stem", default="bpy_model")
+    p_ex.add_argument("--preset", choices=["draft", "studio", "hero"], default="studio")
+    p_ex.add_argument("--lighting", choices=["studio_soft", "studio_dark", "daylight", "rim_dramatic"], default="studio_soft")
+    p_ex.add_argument("--engine", choices=["cycles", "eevee", "workbench"], default="cycles")
+    p_ex.set_defaults(func=run_exec_bpy)
 
     args = ap.parse_args()
     args.func(args)

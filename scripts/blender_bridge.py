@@ -1,64 +1,55 @@
 #!/usr/bin/env python3
-"""Blend It v3.0 — Tier 2 Headless Blender Bridge (Cycles CPU + OIDN + AgX + Declarative SubD/Modifier DSL).
+"""Blend It v4.0 Standalone — Tier 2 Modular Headless Blender Orchestrator.
 
-Usage:
-  1. Validate a modeling recipe anywhere (no Blender required):
-       python3 scripts/blender_bridge.py validate examples/07_subd_speaker.blender.json
-
-  2. Render any .glb or .scene.json with Cycles CPU + OIDN + AgX + Bevel shader:
-       blender --background --python scripts/blender_bridge.py -- render \
-           --input model.glb --out hero.png --preset studio --lighting studio_soft
-
-  3. Build a SubD/Modifier model from a declarative .blender.json recipe -> .glb + Cycles hero:
-       blender --background --python scripts/blender_bridge.py -- model \
-           --recipe examples/07_subd_speaker.blender.json --out-glb out/speaker.glb --out-render out/speaker_hero.png
+Orchestrates 7 modular plugins under `scripts/blender_modules/`:
+  - shader_graph.py      (Procedural Principled BSDF & Bevel shader)
+  - render_and_comp.py   (Cycles / EEVEE / Workbench + AgX + Compositor FX)
+  - modeling_and_uv.py   (54 modifiers, BMesh edit ops, Smart UV unwrap)
+  - geo_nodes.py         (Procedural Geometry Nodes presets)
+  - physics_sim.py       (Cloth, Rigid/Soft Body, Fluid, Ocean, 13 Force Fields)
+  - anim_gp_vse.py       (Grease Pencil Line Art & animation video rendering)
+  - io_pipeline.py       (Universal import/export & managed exec-bpy escape hatch)
 """
-
 import argparse
 import json
 import math
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from blender_modules import (
+    anim_gp_vse,
+    geo_nodes,
+    io_pipeline,
+    modeling_and_uv,
+    physics_sim,
+    render_and_comp,
+    shader_graph,
+)
 
 try:
     import bpy
-    import mathutils
     HAS_BPY = True
 except ImportError:
     bpy = None
-    mathutils = None
     HAS_BPY = False
 
-
-MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
-    "anodized_black": {"base_color": [0.045, 0.048, 0.055, 1.0], "metallic": 0.88, "roughness": 0.30, "noise_scale": 140.0, "bump_strength": 0.025},
-    "brushed_aluminum": {"base_color": [0.76, 0.78, 0.81, 1.0], "metallic": 0.96, "roughness": 0.24, "anisotropic": 0.65, "noise_scale": 220.0, "bump_strength": 0.02},
-    "bead_blasted_steel": {"base_color": [0.58, 0.61, 0.65, 1.0], "metallic": 0.92, "roughness": 0.36, "noise_scale": 300.0, "bump_strength": 0.04},
-    "raw_brass": {"base_color": [0.82, 0.63, 0.28, 1.0], "metallic": 0.94, "roughness": 0.24, "noise_scale": 160.0, "bump_strength": 0.02},
-    "matte_abs": {"base_color": [0.16, 0.17, 0.19, 1.0], "metallic": 0.0, "roughness": 0.52, "noise_scale": 240.0, "bump_strength": 0.035},
-    "satin_ceramic": {"base_color": [0.78, 0.75, 0.71, 1.0], "metallic": 0.0, "roughness": 0.38, "coat_weight": 0.45, "noise_scale": 90.0, "bump_strength": 0.02},
-    "clear_glass": {"base_color": [0.96, 0.98, 0.99, 1.0], "metallic": 0.0, "roughness": 0.04, "transmission": 0.95, "ior": 1.50},
-    "amber_glass": {"base_color": [0.76, 0.36, 0.08, 1.0], "metallic": 0.0, "roughness": 0.06, "transmission": 0.92, "ior": 1.52},
-    "walnut_wood": {"base_color": [0.22, 0.12, 0.06, 1.0], "metallic": 0.0, "roughness": 0.44, "coat_weight": 0.25, "noise_scale": 18.0, "bump_strength": 0.06},
-    "woven_fabric": {"base_color": [0.22, 0.24, 0.27, 1.0], "metallic": 0.0, "roughness": 0.86, "noise_scale": 420.0, "bump_strength": 0.12},
-    "emissive_led": {"base_color": [0.1, 0.9, 0.5, 1.0], "metallic": 0.0, "roughness": 0.2, "emissive": [0.15, 1.0, 0.55], "emissive_strength": 6.0},
-}
-
-VALID_PRIMITIVES = {"cube", "cylinder", "uv_sphere", "ico_sphere", "torus", "cone", "plane"}
-VALID_MODIFIERS = {"subsurf", "bevel", "solidify", "array", "mirror", "boolean"}
+MATERIAL_PRESETS = shader_graph.MATERIAL_PRESETS
+VALID_PRIMITIVES = modeling_and_uv.VALID_PRIMITIVES
+VALID_MODIFIERS = set(modeling_and_uv.MODIFIER_TYPE_MAP.keys())
 
 
 def validate_recipe(recipe: Dict[str, Any]) -> List[str]:
-    """Validate a declarative .blender.json modeling recipe without requiring Blender."""
+    """Validate a declarative `.blender.json` recipe offline (no Blender required)."""
     errs: List[str] = []
     if not isinstance(recipe, dict):
         return ["Recipe root must be a JSON object."]
     objs = recipe.get("objects")
     if not isinstance(objs, list) or len(objs) == 0:
-        errs.append("Recipe must contain a non-empty `objects` list.")
-        return errs
-
+        return ["Recipe must contain a non-empty `objects` list."]
     names = set()
     for i, obj in enumerate(objs):
         if not isinstance(obj, dict):
@@ -71,456 +62,214 @@ def validate_recipe(recipe: Dict[str, Any]) -> List[str]:
             errs.append(f"Duplicate object name '{name}'.")
         else:
             names.add(name)
-
-        prim = obj.get("primitive")
-        if prim not in VALID_PRIMITIVES:
-            errs.append(f"Object '{name}': unsupported primitive '{prim}' (valid: {sorted(VALID_PRIMITIVES)}).")
-
-        mat = obj.get("material")
-        if isinstance(mat, str) and mat not in MATERIAL_PRESETS:
-            errs.append(f"Object '{name}': unknown material preset '{mat}' (valid: {sorted(MATERIAL_PRESETS)}).")
-
-        for m_idx, mod in enumerate(obj.get("modifiers", [])):
-            mtype = mod.get("type")
-            if mtype not in VALID_MODIFIERS:
-                errs.append(f"Object '{name}' modifier[{m_idx}]: invalid type '{mtype}'.")
-            if mtype == "boolean" and not mod.get("target"):
-                errs.append(f"Object '{name}' boolean modifier missing `target` object name.")
+        errs.extend(modeling_and_uv.validate_object_spec(obj, i))
+        if "material" in obj:
+            errs.extend(shader_graph.validate_material_spec(obj["material"], f"Object '{name}'.material"))
+        if "geo_nodes" in obj:
+            errs.extend(geo_nodes.validate_geo_nodes_spec(obj["geo_nodes"], f"Object '{name}'.geo_nodes"))
+        if "physics" in obj:
+            errs.extend(physics_sim.validate_physics_spec(obj["physics"], f"Object '{name}'.physics"))
+    for fi, ff in enumerate(recipe.get("force_fields", [])):
+        errs.extend(physics_sim.validate_force_field(ff, fi))
+    if "render" in recipe:
+        errs.extend(render_and_comp.validate_render_config(recipe["render"]))
+    errs.extend(anim_gp_vse.validate_anim_gp_spec(recipe))
     return errs
 
-
-# ---------------------------------------------------------------------------
-# Blender Runtime Implementation (only called when HAS_BPY is True)
-# ---------------------------------------------------------------------------
 
 def _clear_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
 
-def _set_principled_input(bsdf, names: Tuple[str, ...], value):
-    for nm in names:
-        if nm in bsdf.inputs:
-            bsdf.inputs[nm].default_value = value
-            return
-
-
-def _build_procedural_material(name: str, spec: Any, bevel_radius: float = 0.002):
-    if isinstance(spec, str):
-        cfg = dict(MATERIAL_PRESETS.get(spec, MATERIAL_PRESETS["matte_abs"]))
-    elif isinstance(spec, dict):
-        preset_name = spec.get("preset")
-        cfg = dict(MATERIAL_PRESETS[preset_name]) if preset_name in MATERIAL_PRESETS else {}
-        cfg.update(spec)
-    else:
-        cfg = dict(MATERIAL_PRESETS["matte_abs"])
-
-    mat = bpy.data.materials.new(name=name)
-    mat.use_nodes = True
-    nt = mat.node_tree
-    nt.nodes.clear()
-
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
-
-    bc = cfg.get("base_color", [0.72, 0.72, 0.75, 1.0])
-    if len(bc) == 3:
-        bc = [bc[0], bc[1], bc[2], 1.0]
-    _set_principled_input(bsdf, ("Base Color",), tuple(bc))
-    _set_principled_input(bsdf, ("Metallic",), float(cfg.get("metallic", 0.0)))
-    _set_principled_input(bsdf, ("Roughness",), float(cfg.get("roughness", 0.45)))
-    _set_principled_input(bsdf, ("IOR",), float(cfg.get("ior", 1.5)))
-    _set_principled_input(bsdf, ("Transmission Weight", "Transmission"), float(cfg.get("transmission", 0.0)))
-    _set_principled_input(bsdf, ("Coat Weight", "Clearcoat"), float(cfg.get("coat_weight", 0.0)))
-    _set_principled_input(bsdf, ("Anisotropic",), float(cfg.get("anisotropic", 0.0)))
-
-    if "emissive" in cfg:
-        em = cfg["emissive"]
-        em4 = (em[0], em[1], em[2], 1.0)
-        _set_principled_input(bsdf, ("Emission Color", "Emission"), em4)
-        _set_principled_input(bsdf, ("Emission Strength",), float(cfg.get("emissive_strength", 2.0)))
-
-    # Automatic hard-surface Bevel shader + optional procedural micro-bump
-    bevel_node = nt.nodes.new("ShaderNodeBevel")
-    bevel_node.samples = 4
-    bevel_node.inputs["Radius"].default_value = max(bevel_radius, 0.0002)
-
-    bump_str = float(cfg.get("bump_strength", 0.0))
-    if bump_str > 1e-4:
-        tex_coord = nt.nodes.new("ShaderNodeTexCoord")
-        noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = float(cfg.get("noise_scale", 160.0))
-        noise.inputs["Detail"].default_value = 6.0
-        noise.inputs["Roughness"].default_value = 0.6
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = bump_str
-        bump.inputs["Distance"].default_value = max(bevel_radius * 0.4, 0.0005)
-        nt.links.new(tex_coord.outputs["Object"], noise.inputs["Vector"])
-        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        nt.links.new(bevel_node.outputs["Normal"], bump.inputs["Normal"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-    else:
-        nt.links.new(bevel_node.outputs["Normal"], bsdf.inputs["Normal"])
-
-    return mat
-
-
-def _inject_bevel_into_imported_materials(bevel_radius: float):
-    """Add subtle Bevel Shader to imported CAD Principled BSDFs so edges catch studio highlights."""
-    for mat in bpy.data.materials:
-        if not mat.use_nodes or not mat.node_tree:
-            continue
-        nt = mat.node_tree
-        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
-        if not bsdf:
-            continue
-        if bsdf.inputs["Normal"].is_linked:
-            continue  # Preserve explicit normal maps
-        bevel = nt.nodes.new("ShaderNodeBevel")
-        bevel.samples = 4
-        bevel.inputs["Radius"].default_value = bevel_radius
-        nt.links.new(bevel.outputs["Normal"], bsdf.inputs["Normal"])
-
-
-def _scene_mesh_bounds() -> Tuple["mathutils.Vector", "mathutils.Vector"]:
-    meshes = [o for o in bpy.context.scene.objects if o.type == "MESH" and not o.name.startswith("__studio_")]
-    if not meshes:
-        return mathutils.Vector((-0.5, -0.5, 0.0)), mathutils.Vector((0.5, 0.5, 1.0))
-    pts = []
-    for obj in meshes:
-        for corner in obj.bound_box:
-            pts.append(obj.matrix_world @ mathutils.Vector(corner))
-    bmin = mathutils.Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
-    bmax = mathutils.Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
-    return bmin, bmax
-
-
-def _setup_cycles_studio(bmin, bmax, preset: str, lighting: str, focal_mm: float, hdr: Optional[str], camera_spec: Optional[str]):
-    scene = bpy.context.scene
-    scene.render.engine = "CYCLES"
-    scene.cycles.device = "CPU"
-    scene.cycles.use_adaptive_sampling = True
-    scene.cycles.adaptive_threshold = 0.02
-    scene.cycles.use_denoising = True
-    try:
-        scene.cycles.denoiser = "OPENIMAGEDENOISE"
-    except Exception:
-        pass
-
-    # AgX color management (Blender 4.0+ standard, graceful fallback to Filmic)
-    try:
-        scene.view_settings.view_transform = "AgX"
-        scene.view_settings.look = "AgX - Medium High Contrast"
-    except Exception:
-        scene.view_settings.view_transform = "Filmic"
-    scene.view_settings.exposure = 0.0
-
-    res_map = {"draft": (512, 24), "studio": (800, 64), "hero": (1200, 128)}
-    px, samples = res_map.get(preset, (800, 64))
-    scene.render.resolution_x = px
-    scene.render.resolution_y = px
-    scene.render.resolution_percentage = 100
-    scene.cycles.samples = samples
-    scene.cycles.max_bounces = 6
-    scene.cycles.diffuse_bounces = 3
-    scene.cycles.glossy_bounces = 4
-    scene.cycles.transmission_bounces = 6
-
-    center = (bmin + bmax) * 0.5
-    size = bmax - bmin
-    max_dim = max(size.x, size.y, size.z, 1e-3)
-
-    # World background / optional HDRI
-    world = bpy.data.worlds.new("__studio_world")
-    scene.world = world
-    world.use_nodes = True
-    wnt = world.node_tree
-    bg = wnt.nodes.get("Background")
-    if hdr and os.path.exists(hdr):
-        env = wnt.nodes.new("ShaderNodeTexEnvironment")
-        env.image = bpy.data.images.load(hdr)
-        wnt.links.new(env.outputs["Color"], bg.inputs["Color"])
-        bg.inputs["Strength"].default_value = 1.0
-    else:
-        bg_col = (0.04, 0.045, 0.06, 1.0) if lighting in ("studio_dark", "rim_dramatic") else (0.14, 0.15, 0.18, 1.0)
-        bg.inputs["Color"].default_value = bg_col
-        bg.inputs["Strength"].default_value = 0.45
-
-    # Seamless curved studio cyclorama floor + backdrop
-    bpy.ops.mesh.primitive_plane_add(size=max_dim * 10.0, location=(center.x, center.y, bmin.z - max_dim * 0.0005))
-    cyc = bpy.context.active_object
-    cyc.name = "__studio_cyclorama"
-    cyc_col = [0.06, 0.065, 0.075, 1.0] if lighting in ("studio_dark", "rim_dramatic") else [0.38, 0.39, 0.42, 1.0]
-    cyc_mat = _build_procedural_material("__studio_cyc_mat", {"base_color": cyc_col, "metallic": 0.0, "roughness": 0.40}, bevel_radius=0.0)
-    cyc.data.materials.append(cyc_mat)
-
-    # Calibrated area softbox lights
-    def add_softbox(name: str, offset: Tuple[float, float, float], power_scale: float, color: Tuple[float, float, float], sz: float):
-        loc = center + mathutils.Vector(offset) * max_dim
-        ld = bpy.data.lights.new(name=name, type="AREA")
-        ld.shape = "RECTANGLE"
-        ld.size = sz * max_dim
-        ld.size_y = sz * 0.75 * max_dim
-        ld.energy = power_scale * (max_dim * max_dim) * 140.0
-        ld.color = color
-        lo = bpy.data.objects.new(name=name, object_data=ld)
-        scene.collection.objects.link(lo)
-        lo.location = loc
-        direction = center - loc
-        lo.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
-
-    if lighting == "studio_dark":
-        add_softbox("__studio_key", (1.8, -1.6, 2.0), 1.3, (1.0, 0.94, 0.86), 1.1)
-        add_softbox("__studio_rim", (-1.9, 1.6, 1.3), 0.9, (0.68, 0.84, 1.0), 0.9)
-        add_softbox("__studio_top", (0.0, 0.0, 2.6), 0.5, (0.95, 0.97, 1.0), 1.4)
-    elif lighting == "daylight":
-        add_softbox("__studio_sun", (2.4, -1.8, 3.0), 2.4, (1.0, 0.95, 0.85), 0.6)
-        add_softbox("__studio_sky", (-2.0, 1.4, 2.0), 0.7, (0.76, 0.88, 1.0), 2.0)
-    elif lighting == "rim_dramatic":
-        add_softbox("__studio_rim", (-1.8, 1.8, 1.6), 1.8, (0.72, 0.86, 1.0), 0.9)
-        add_softbox("__studio_key", (1.9, -1.2, 1.5), 1.5, (1.0, 0.84, 0.68), 0.85)
-    else:
-        add_softbox("__studio_key", (1.8, -1.7, 2.1), 1.2, (1.0, 0.95, 0.88), 1.4)
-        add_softbox("__studio_fill", (-2.1, -1.2, 1.4), 0.55, (0.82, 0.90, 1.0), 1.6)
-        add_softbox("__studio_rim", (-0.8, 2.0, 1.7), 0.85, (0.90, 0.94, 1.0), 1.1)
-
-    # Physical 8-corner auto-framed camera (Blender is Z-up)
-    az_deg, el_deg = 38.0, 24.0
-    if camera_spec and "," in camera_spec:
-        az_s, el_s = camera_spec.split(",", 1)
-        az_deg, el_deg = float(az_s), float(el_s)
-    az = math.radians(az_deg)
-    el = math.radians(el_deg)
-    cam_dir = mathutils.Vector((math.cos(el) * math.sin(az), -math.cos(el) * math.cos(az), math.sin(el))).normalized()
-
-    cam_data = bpy.data.cameras.new("__studio_cam")
-    cam_data.lens = focal_mm
-    cam_data.sensor_width = 36.0
-    cam_obj = bpy.data.objects.new("__studio_cam", cam_data)
-    scene.collection.objects.link(cam_obj)
-    scene.camera = cam_obj
-
-    fov_half = math.atan(36.0 / (2.0 * max(focal_mm, 12.0)))
-    tan_h = math.tan(fov_half)
-    world_up = mathutils.Vector((0, 0, 1))
-    right = (-cam_dir).cross(world_up).normalized()
-    up = right.cross(-cam_dir).normalized()
-    req_dist = max_dim * 1.4
-    for i in range(8):
-        corner = mathutils.Vector((
-            bmax.x if (i & 1) else bmin.x,
-            bmax.y if (i & 2) else bmin.y,
-            bmax.z if (i & 4) else bmin.z,
-        ))
-        rel = corner - center
-        d_req = rel.dot(cam_dir) + max(abs(rel.dot(right)), abs(rel.dot(up))) / (tan_h * 0.74)
-        req_dist = max(req_dist, d_req)
-
-    cam_obj.location = center + cam_dir * req_dist
-    cam_obj.rotation_euler = (center - cam_obj.location).to_track_quat("-Z", "Y").to_euler()
-
-
 def _run_blender_render(args):
     _clear_scene()
-    inp = args.input
+    inp = os.path.abspath(args.input)
     if inp.lower().endswith(".json"):
-        with open(inp, "r", encoding="utf-8") as f:
-            spec = json.load(f)
-        base_dir = os.path.dirname(os.path.abspath(inp))
+        spec = json.load(open(inp, "r", encoding="utf-8"))
+        base_dir = os.path.dirname(inp)
         for item in spec.get("assets", []):
             ap = item["path"]
             if not os.path.isabs(ap):
                 ap = os.path.join(base_dir, ap)
-            before = set(bpy.context.scene.objects)
-            bpy.ops.import_scene.gltf(filepath=ap)
-            added = [o for o in bpy.context.scene.objects if o not in before]
-            t = item.get("translate", [0, 0, 0])
-            r = item.get("rotate_deg", [0, 0, 0])
-            s = item.get("scale", [1, 1, 1])
+            before = set(bpy.data.objects)
+            io_pipeline.import_asset(ap)
+            added = [o for o in bpy.data.objects if o not in before and o.parent is None]
+            t = item.get("translate", [0.0, 0.0, 0.0])
+            r = item.get("rotate_deg", [0.0, 0.0, 0.0])
+            s = item.get("scale", [1.0, 1.0, 1.0])
             if isinstance(s, (int, float)):
                 s = [s, s, s]
             for o in added:
-                if o.parent is None:
-                    o.location = (o.location.x + t[0], o.location.y + t[1], o.location.z + t[2])
-                    o.rotation_euler = (math.radians(r[0]), math.radians(r[1]), math.radians(r[2]))
-                    o.scale = (o.scale.x * s[0], o.scale.y * s[1], o.scale.z * s[2])
+                o.location = (o.location.x + float(t[0]), o.location.y - float(t[2]), o.location.z + float(t[1]))
+                o.rotation_euler = (
+                    o.rotation_euler.x + math.radians(float(r[0])),
+                    o.rotation_euler.y + math.radians(float(r[2])),
+                    o.rotation_euler.z + math.radians(float(r[1])),
+                )
+                o.scale = (o.scale.x * float(s[0]), o.scale.y * float(s[1]), o.scale.z * float(s[2]))
     else:
-        bpy.ops.import_scene.gltf(filepath=inp)
+        io_pipeline.import_asset(inp)
 
-    bpy.context.view_layer.update()
-    bmin, bmax = _scene_mesh_bounds()
-    max_dim = max((bmax - bmin).x, (bmax - bmin).y, (bmax - bmin).z, 1e-3)
-    _inject_bevel_into_imported_materials(max_dim * 0.0035)
-    _setup_cycles_studio(bmin, bmax, args.preset, args.lighting, args.focal, args.hdr, args.camera)
-
+    shader_graph.inject_bevel_into_imported_materials(bevel_radius=0.002)
+    bmin, bmax = render_and_comp.scene_mesh_bounds()
+    render_and_comp.setup_studio_render(
+        bmin,
+        bmax,
+        preset=args.preset or "studio",
+        lighting=args.lighting or "studio_soft",
+        focal_mm=float(args.focal or 50.0),
+        hdr=args.hdr,
+        camera_spec=args.camera,
+        engine=args.engine or "cycles",
+    )
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     bpy.context.scene.render.filepath = os.path.abspath(args.out)
     bpy.ops.render.render(write_still=True)
 
 
 def _run_blender_model(args):
-    with open(args.recipe, "r", encoding="utf-8") as f:
-        recipe = json.load(f)
+    recipe = json.load(open(args.recipe, "r", encoding="utf-8"))
     errs = validate_recipe(recipe)
     if errs:
-        raise ValueError("Invalid Blender recipe:\n  - " + "\n  - ".join(errs))
+        raise ValueError(f"Invalid recipe:\n" + "\n".join(f"  - {e}" for e in errs))
 
     _clear_scene()
     unit_scale = 0.001 if recipe.get("units", "mm") == "mm" else 1.0
     created: Dict[str, Any] = {}
-    helper_cutters: List[str] = []
+    cutters = set()
 
     for spec in recipe["objects"]:
-        name = spec["name"]
-        prim = spec["primitive"]
-        p = spec.get("params", {})
-        loc = [float(v) * unit_scale for v in spec.get("location", [0, 0, 0])]
-        rot = [math.radians(float(v)) for v in spec.get("rotation_deg", [0, 0, 0])]
-
-        if prim == "cube":
-            bpy.ops.mesh.primitive_cube_add(size=1.0, location=loc, rotation=rot)
-            obj = bpy.context.active_object
-            sz = spec.get("size", [100, 100, 100])
-            obj.scale = (sz[0] * unit_scale, sz[1] * unit_scale, sz[2] * unit_scale)
-        elif prim == "cylinder":
-            bpy.ops.mesh.primitive_cylinder_add(
-                vertices=int(p.get("segments", 48)),
-                radius=float(p.get("radius", 50.0)) * unit_scale,
-                depth=float(p.get("depth", 100.0)) * unit_scale,
-                location=loc, rotation=rot,
-            )
-            obj = bpy.context.active_object
-        elif prim == "uv_sphere":
-            bpy.ops.mesh.primitive_uv_sphere_add(
-                segments=int(p.get("segments", 48)),
-                ring_count=int(p.get("rings", 24)),
-                radius=float(p.get("radius", 50.0)) * unit_scale,
-                location=loc, rotation=rot,
-            )
-            obj = bpy.context.active_object
-        elif prim == "ico_sphere":
-            bpy.ops.mesh.primitive_ico_sphere_add(
-                subdivisions=int(p.get("subdivisions", 3)),
-                radius=float(p.get("radius", 50.0)) * unit_scale,
-                location=loc, rotation=rot,
-            )
-            obj = bpy.context.active_object
-        elif prim == "torus":
-            bpy.ops.mesh.primitive_torus_add(
-                major_segments=int(p.get("major_segments", 48)),
-                minor_segments=int(p.get("minor_segments", 20)),
-                major_radius=float(p.get("major_radius", 50.0)) * unit_scale,
-                minor_radius=float(p.get("minor_radius", 12.0)) * unit_scale,
-                location=loc, rotation=rot,
-            )
-            obj = bpy.context.active_object
-        elif prim == "cone":
-            bpy.ops.mesh.primitive_cone_add(
-                vertices=int(p.get("segments", 48)),
-                radius1=float(p.get("radius1", 50.0)) * unit_scale,
-                radius2=float(p.get("radius2", 10.0)) * unit_scale,
-                depth=float(p.get("depth", 100.0)) * unit_scale,
-                location=loc, rotation=rot,
-            )
-            obj = bpy.context.active_object
-        else:
-            bpy.ops.mesh.primitive_plane_add(size=float(p.get("size", 100.0)) * unit_scale, location=loc, rotation=rot)
-            obj = bpy.context.active_object
-
-        obj.name = name
-        if "scale" in spec:
-            sc = spec["scale"]
-            obj.scale = (obj.scale.x * sc[0], obj.scale.y * sc[1], obj.scale.z * sc[2])
-        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-
-        if spec.get("smooth", True):
-            bpy.ops.object.shade_smooth()
-
-        if spec.get("is_cutter", False):
-            helper_cutters.append(name)
-
-        if "material" in spec and not spec.get("is_cutter", False):
-            mat = _build_procedural_material(f"mat_{name}", spec["material"], bevel_radius=2.0 * unit_scale)
+        obj = modeling_and_uv.create_primitive(spec, unit_scale)
+        created[spec["name"]] = obj
+        if spec.get("hide_render"):
+            cutters.add(spec["name"])
+            obj.hide_render = True
+        if spec.get("edit_ops"):
+            modeling_and_uv.apply_bmesh_edit_ops(obj, spec["edit_ops"], unit_scale)
+        if spec.get("smooth", True) and obj.type == "MESH":
+            for poly in obj.data.polygons:
+                poly.use_smooth = True
+        if "material" in spec:
+            mat = shader_graph.build_material(f"mat_{spec['name']}", spec["material"], bevel_radius=0.0015)
             obj.data.materials.append(mat)
 
-        created[name] = obj
-
-    # Apply modifier stacks in declared order
     for spec in recipe["objects"]:
         obj = created[spec["name"]]
-        for m_idx, m in enumerate(spec.get("modifiers", [])):
-            mtype = m["type"]
-            if mtype == "bevel":
-                mod = obj.modifiers.new(f"Bevel_{m_idx}", "BEVEL")
-                mod.width = float(m.get("width", 2.0)) * unit_scale
-                mod.segments = int(m.get("segments", 3))
-                mod.limit_method = m.get("limit_method", "ANGLE")
-            elif mtype == "subsurf":
-                mod = obj.modifiers.new(f"Subsurf_{m_idx}", "SUBSURF")
-                mod.levels = int(m.get("levels", 2))
-                mod.render_levels = int(m.get("levels", 2))
-            elif mtype == "solidify":
-                mod = obj.modifiers.new(f"Solidify_{m_idx}", "SOLIDIFY")
-                mod.thickness = float(m.get("thickness", 3.0)) * unit_scale
-                mod.offset = float(m.get("offset", -1.0))
-            elif mtype == "array":
-                mod = obj.modifiers.new(f"Array_{m_idx}", "ARRAY")
-                mod.count = int(m.get("count", 3))
-                if "offset" in m:
-                    mod.use_relative_offset = False
-                    mod.use_constant_offset = True
-                    off = m["offset"]
-                    mod.constant_offset_displace = (off[0] * unit_scale, off[1] * unit_scale, off[2] * unit_scale)
-            elif mtype == "mirror":
-                mod = obj.modifiers.new(f"Mirror_{m_idx}", "MIRROR")
-                ax = m.get("axis", "x").lower()
-                mod.use_axis = (ax == "x", ax == "y", ax == "z")
-            elif mtype == "boolean":
-                target = created.get(m["target"])
-                if target is None:
-                    raise ValueError(f"Boolean target '{m['target']}' not found for '{spec['name']}'.")
-                mod = obj.modifiers.new(f"Bool_{m_idx}", "BOOLEAN")
-                mod.operation = m.get("operation", "DIFFERENCE").upper()
-                mod.object = target
+        for m_idx, mod in enumerate(spec.get("modifiers", [])):
+            modeling_and_uv.add_modifier_generic(obj, m_idx, mod, created, unit_scale)
+        if "geo_nodes" in spec:
+            geo_nodes.apply_geo_nodes(obj, spec["geo_nodes"], created, unit_scale)
+        if "physics" in spec:
+            physics_sim.apply_physics(obj, spec["physics"], unit_scale)
 
-    # Evaluate and remove helper cutter objects before export
+    for ff in recipe.get("force_fields", []):
+        physics_sim.add_force_field(ff, unit_scale)
+
+    has_physics = any("physics" in o for o in recipe["objects"])
+    if has_physics:
+        physics_sim.bake_simulation_to_frame(int(recipe.get("frames", 60)))
+
     bpy.context.view_layer.update()
-    for obj in list(created.values()):
-        if obj.name in helper_cutters:
+    for name, obj in list(created.items()):
+        if name in cutters or obj.type != "MESH":
             continue
         bpy.ops.object.select_all(action="DESELECT")
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
         for mod in list(obj.modifiers):
-            bpy.ops.object.modifier_apply(modifier=mod.name)
-        bpy.ops.object.mode_set(mode="EDIT")
-        bpy.ops.mesh.select_all(action="SELECT")
-        try:
-            bpy.ops.uv.smart_project(angle_limit=math.radians(66.0), island_margin=0.02)
-        except Exception:
-            pass
-        bpy.ops.object.mode_set(mode="OBJECT")
+            try:
+                bpy.ops.object.modifier_apply(modifier=mod.name)
+            except Exception:
+                pass
+        modeling_and_uv.apply_uv_unwrap(obj, "smart_project")
 
-    for cname in helper_cutters:
+    for cname in cutters:
         cobj = created.get(cname)
-        if cobj:
+        if cobj is not None:
             bpy.data.objects.remove(cobj, do_unlink=True)
 
-    # Export clean GLB
-    if args.out_glb:
-        os.makedirs(os.path.dirname(os.path.abspath(args.out_glb)), exist_ok=True)
-        bpy.ops.export_scene.gltf(
-            filepath=os.path.abspath(args.out_glb),
-            export_format="GLB",
-            export_apply=True,
-            export_normals=True,
-            export_materials="EXPORT",
-        )
+    if recipe.get("grease_pencil"):
+        anim_gp_vse.setup_grease_pencil_line_art(recipe["grease_pencil"])
 
-    # Optional Cycles hero render
+    if args.out_glb:
+        io_pipeline.export_asset(args.out_glb)
+
+    rcfg = recipe.get("render", {})
+    bmin, bmax = render_and_comp.scene_mesh_bounds()
+    render_and_comp.setup_studio_render(
+        bmin,
+        bmax,
+        preset=args.preset or rcfg.get("preset", "studio"),
+        lighting=args.lighting or rcfg.get("lighting", "studio_soft"),
+        focal_mm=float(rcfg.get("focal_mm", recipe.get("focal_mm", 50.0))),
+        hdr=rcfg.get("hdr"),
+        camera_spec=rcfg.get("camera", recipe.get("camera")),
+        engine=args.engine or rcfg.get("engine", "cycles"),
+        view_transform=rcfg.get("view_transform", "AgX"),
+        exposure=float(rcfg.get("exposure", 0.0)),
+        post_fx=rcfg.get("post_fx"),
+        dof_fstop=float(rcfg.get("dof_fstop", 0.0)),
+    )
+
     if args.out_render:
-        bmin, bmax = _scene_mesh_bounds()
-        _setup_cycles_studio(bmin, bmax, args.preset, args.lighting, float(recipe.get("focal_mm", 50.0)), None, recipe.get("camera"))
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_render)), exist_ok=True)
+        bpy.context.scene.render.filepath = os.path.abspath(args.out_render)
+        bpy.ops.render.render(write_still=True)
+
+    if args.out_video and recipe.get("animation"):
+        anim_gp_vse.setup_animation(recipe["animation"], args.out_video)
+        bpy.ops.render.render(animation=True)
+
+
+def _run_blender_cloth(args):
+    spec = json.load(open(args.spec, "r", encoding="utf-8"))
+    _clear_scene()
+    if spec.get("collider_glb"):
+        cpath = spec["collider_glb"]
+        if not os.path.isabs(cpath):
+            cpath = os.path.join(os.path.dirname(os.path.abspath(args.spec)), cpath)
+        io_pipeline.import_asset(cpath)
+        for obj in list(bpy.data.objects):
+            if obj.type == "MESH":
+                physics_sim.apply_physics(obj, {"type": "collision"}, 1.0)
+
+    bmin, bmax = render_and_comp.scene_mesh_bounds()
+    cx = float(spec.get("center_x", 0.5 * (bmin[0] + bmax[0])))
+    cz = float(spec.get("center_z", 0.5 * (bmin[2] + bmax[2])))
+    height = float(spec.get("height_m", max(bmax[1], 0.12) + 0.03))
+    w = float(spec.get("width_m", 0.26))
+    nx = int(spec.get("nx", spec.get("subdivisions", 34)))
+
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=nx, y_subdivisions=nx, size=w, location=(cx, -cz, height))
+    cloth_obj = bpy.context.active_object
+    cloth_obj.name = spec.get("name", "draped_cloth")
+    for poly in cloth_obj.data.polygons:
+        poly.use_smooth = True
+    mat = shader_graph.build_material(
+        f"mat_{cloth_obj.name}",
+        spec.get("material") or {"preset": spec.get("preset", "cotton")},
+        bevel_radius=0.0,
+    )
+    cloth_obj.data.materials.append(mat)
+    physics_sim.apply_physics(
+        cloth_obj,
+        {"type": "cloth", "preset": spec.get("preset", "cotton"), "self_collision": spec.get("self_collision", True)},
+        1.0,
+    )
+    physics_sim.bake_simulation_to_frame(int(spec.get("frames", 60)))
+
+    if args.out_glb:
+        io_pipeline.export_asset(args.out_glb)
+    if args.out_render:
+        bmin2, bmax2 = render_and_comp.scene_mesh_bounds()
+        render_and_comp.setup_studio_render(
+            bmin2,
+            bmax2,
+            preset=args.preset or "studio",
+            lighting=args.lighting or "studio_soft",
+            engine=args.engine or "cycles",
+            post_fx=spec.get("post_fx"),
+        )
         os.makedirs(os.path.dirname(os.path.abspath(args.out_render)), exist_ok=True)
         bpy.context.scene.render.filepath = os.path.abspath(args.out_render)
         bpy.ops.render.render(write_still=True)
@@ -528,47 +277,73 @@ def _run_blender_model(args):
 
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
-    ap = argparse.ArgumentParser(description="Blend It v3.0 Headless Blender Bridge")
+    ap = argparse.ArgumentParser(description="Blend It v4.0 Modular Headless Blender Bridge")
     sub = ap.add_subparsers(dest="cmd", required=True)
-
-    p_val = sub.add_parser("validate", help="Validate a .blender.json recipe (works without Blender)")
-    p_val.add_argument("recipe")
-
-    p_ren = sub.add_parser("render", help="Render .glb or .scene.json with Cycles CPU + OIDN + AgX")
-    p_ren.add_argument("--input", required=True)
-    p_ren.add_argument("--out", required=True)
-    p_ren.add_argument("--preset", choices=["draft", "studio", "hero"], default="studio")
-    p_ren.add_argument("--lighting", default="studio_soft")
-    p_ren.add_argument("--focal", type=float, default=50.0)
-    p_ren.add_argument("--hdr", default=None)
-    p_ren.add_argument("--camera", default=None)
-
-    p_mod = sub.add_parser("model", help="Build SubD/Modifier model from .blender.json recipe")
-    p_mod.add_argument("--recipe", required=True)
-    p_mod.add_argument("--out-glb", required=True)
-    p_mod.add_argument("--out-render", default=None)
-    p_mod.add_argument("--preset", choices=["draft", "studio", "hero"], default="studio")
-    p_mod.add_argument("--lighting", default="studio_soft")
+    sub.add_parser("validate").add_argument("recipe")
+    for cname, flags in (
+        ("render", (("--input", True), ("--out", True), ("--preset", False), ("--lighting", False), ("--engine", False), ("--focal", False), ("--hdr", False), ("--camera", False))),
+        ("model", (("--recipe", True), ("--out-glb", True), ("--out-render", False), ("--out-video", False), ("--preset", False), ("--lighting", False), ("--engine", False))),
+        ("cloth", (("--spec", True), ("--out-glb", True), ("--out-render", False), ("--preset", False), ("--lighting", False), ("--engine", False))),
+        ("convert", (("--input", True), ("--output", True))),
+        ("exec-bpy", (("--script", True), ("--out-glb", True), ("--out-render", False), ("--preset", False), ("--lighting", False), ("--engine", False))),
+    ):
+        p = sub.add_parser(cname)
+        for fn, req in flags:
+            p.add_argument(fn, required=req, default=None)
 
     args = ap.parse_args(argv)
     if args.cmd == "validate":
-        with open(args.recipe, "r", encoding="utf-8") as f:
-            rec = json.load(f)
+        rec = json.load(open(args.recipe, "r", encoding="utf-8"))
         errs = validate_recipe(rec)
         if errs:
             print(json.dumps({"valid": False, "errors": errs}, indent=2))
             sys.exit(1)
-        print(json.dumps({"valid": True, "object_count": len(rec["objects"]), "presets_available": sorted(MATERIAL_PRESETS)}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "valid": True,
+                    "object_count": len(rec["objects"]),
+                    "material_presets": sorted(MATERIAL_PRESETS),
+                    "modifiers_supported": len(VALID_MODIFIERS),
+                    "geo_node_presets": sorted(geo_nodes.VALID_GN_PRESETS),
+                    "physics_types": sorted(physics_sim.VALID_PHYSICS_TYPES),
+                    "post_fx": sorted(render_and_comp.VALID_POST_FX),
+                },
+                indent=2,
+            )
+        )
         return
 
     if not HAS_BPY:
-        sys.stderr.write("ERROR: `bpy` not available. Run this command via `blender --background --python scripts/blender_bridge.py -- ...`\n")
+        sys.stderr.write("ERROR: `bpy` not available.\n")
         sys.exit(1)
 
     if args.cmd == "render":
         _run_blender_render(args)
     elif args.cmd == "model":
         _run_blender_model(args)
+    elif args.cmd == "cloth":
+        _run_blender_cloth(args)
+    elif args.cmd == "convert":
+        _clear_scene()
+        io_pipeline.import_asset(args.input)
+        io_pipeline.export_asset(args.output)
+    elif args.cmd == "exec-bpy":
+        _clear_scene()
+        io_pipeline.run_escape_hatch_script(args.script)
+        io_pipeline.export_asset(args.out_glb)
+        if args.out_render:
+            bmin, bmax = render_and_comp.scene_mesh_bounds()
+            render_and_comp.setup_studio_render(
+                bmin,
+                bmax,
+                preset=args.preset or "studio",
+                lighting=args.lighting or "studio_soft",
+                engine=args.engine or "cycles",
+            )
+            os.makedirs(os.path.dirname(os.path.abspath(args.out_render)), exist_ok=True)
+            bpy.context.scene.render.filepath = os.path.abspath(args.out_render)
+            bpy.ops.render.render(write_still=True)
 
 
 if __name__ == "__main__":

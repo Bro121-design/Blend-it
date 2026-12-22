@@ -1,22 +1,13 @@
-# Blend It v3.0 Standalone
+# Blend It v4.0 Standalone
 
-AI-first, dual-tier 3D CAD, spatial QA, and photoreal studio path tracing pipeline built for zero-GPU machines and autonomous AI agents — **zero Node.js, zero npm, and zero external CAD CLI required.**
+AI-first, dual-tier 3D CAD, XPBD cloth physics, Spatial Truth QA, and photoreal studio path tracing pipeline — **zero Node.js, zero npm, and zero GPU required for Tier 1**, paired with a **7-plugin modular Tier 2 headless Blender suite**.
 
 ## Dual-Tier Architecture
 
-| Tier | Engine | Typical CPU Time | Capabilities |
-| :--- | :--- | :--- | :--- |
-| **Tier 1 (Standalone Core)** | Pure-Python `scripts/cad_kernel.py` (`manifold3d` + `trimesh`) + C++17 **Monte Carlo Path Tracer & À-Trous Denoiser** | `~0.4s` draft / `~1.5–2.5s` studio | Exact watertight manifold CSG CAD (`build`), `.glb`/`.stl`/`.3mf`/`.obj` export, 4-view dimensioned SVG blueprints (`_blueprint.svg`), 4-tile Multi-Angle AI Inspection Sheet, live `--clip-plane` cutaways, **Spatial Truth JSON v3.0**, AgX tone mapping |
-| **Tier 2 (`--backend blender`)** | Headless Blender 4.x Cycles CPU + OpenImageDenoise (OIDN) + Declarative SubD/Modifier DSL | `~3–15s` CPU | Cycles photorealism, automatic hard-surface Bevel shader, procedural node materials, SubD/Bevel/Solidify/Array/Mirror/Boolean recipes — checked by the exact same Spatial Truth QA gates |
-
-## Key Features
-
-- **Standalone Python CAD Kernel (`scripts/cad_kernel.py`):** Exact manifold CSG powered by `manifold3d` (Apache-2.0) and `trimesh` (MIT) in millimeters (Z-up). Includes `box`, `bevel_box`, `cyl`, `cone`, `sphere`, `torus`, `pipe`, `revolve`, `extrude2d`, involute `gear`, watertight helical `thread`, `shell`, boolean operators (`+`, `-`, `^`), patterns, `align_z0`/`on`, `clearance`/`section` checks, strict watertight validation, mm→m Z-up→Y-up `.glb` export (with transmission/IOR/clearcoat/emissive extensions), mm `.stl`/`.3mf`/`.obj` export, and 4-view dimensioned SVG blueprint generation.
-- **CPU Monte Carlo Path Tracer (`scripts/aether3d_rt.cpp`):** 2–4 bounce path tracing with NEE + MIS rectangular softboxes, Heitz GGX VNDF, Smith correlated G, multi-scattering compensation, clearcoat, thin-glass transmission, emission, UB-free finite-difference 3D fBm micro-bump, shadow-terminator offset, curved studio cyclorama, 4 lighting presets, optional Radiance `.hdr` loader, 3-pass edge-stopping À-Trous denoiser, Blender AgX tone mapping, and exact IEC 61966-2-1 sRGB encoding.
-- **4-Tile AI Inspection Sheet (`--mode sheet`):** **Front-Right 3/4 Beauty | Rear-Left 3/4 Beauty | Top-Down / Live Cutaway | Diagnostics (Part-ID + Uniform 1px Screen-Space Wireframe + Magenta Back-face Alert)**.
-- **Per-Part Spatial Truth JSON v3.0 (`--json-out`):** Reports per-part `bbox_min_mm`, `bbox_max_mm`, `centroid_mm`, `size_mm`, `distance_to_floor_mm`, pairwise `aabb_gap_mm`, triangle-level `overlapping_pairs`, `backface_pixel_pct`, `frame_coverage_pct`, and actionable `E_*` error codes (`--fail-on-qa`).
-- **Hardened GLB 2.0 Loader & Multi-Asset Staging (`scripts/aether3d_build.py`):** Recursive `scenes`/`nodes` transforms, inverse-transpose normals with negative-determinant winding flips, `byteStride` interleaved buffers, `normalized` ints, `COLOR_0`, embedded textures, `doubleSided`, `alphaMode`, and declarative `.scene.json` composition.
-- **Optional Blender Bridge (`scripts/blender_bridge.py`):** Standalone recipe validation (`validate`) plus headless Cycles CPU + OIDN rendering and SubD modeling recipes.
+| Tier | Engine | Capabilities |
+| :--- | :--- | :--- |
+| **Tier 1 (Standalone Core)** | `scripts/cad_kernel.py` (`manifold3d` + `trimesh`) + `scripts/cloth_sim.cpp` (C++17 XPBD) + `scripts/aether3d_rt.cpp` (C++17 Monte Carlo Path Tracer + À-Trous Denoiser) | Exact watertight CSG CAD (`build`), smooth Catmull-Rom `revolve`, involute gears, helical threads, `.glb`/`.stl`/`.3mf`/`.obj` export, 4-view dimensioned SVG blueprints, XPBD cloth draping (`cloth`) with BVH collision & self-collision, 4-tile AI Inspection Sheet, live `--clip-plane` cutaways, **Spatial Truth JSON v3.0**, AgX tone mapping |
+| **Tier 2 (`--backend blender`)** | `scripts/blender_bridge.py` + 7 plugins in `scripts/blender_modules/` | Cycles CPU (+ OIDN) / EEVEE / Workbench, compositor FX, 54 modifiers, BMesh ops, Geometry Nodes presets, Cloth/Rigid/Soft/Fluid/Ocean + 13 Force Fields, Grease Pencil Line Art, animation video export, universal I/O, and managed `exec-bpy` escape hatch |
 
 ## Quick Start
 
@@ -24,31 +15,37 @@ AI-first, dual-tier 3D CAD, spatial QA, and photoreal studio path tracing pipeli
 ```bash
 pip install manifold3d trimesh numpy Pillow networkx lxml
 ```
-*(Optional: install Blender 4.x on `PATH` for Tier 2 Cycles rendering and SubD recipes. `networkx` and `lxml` enable `.3mf` export via `trimesh`.)*
+*(Optional: install Blender 4.x on `PATH` for Tier 2. `networkx` and `lxml` enable `.3mf` export via `trimesh`.)*
 
-### 2. Run Preflight Check
+### 2. Preflight Check
 ```bash
 python3 scripts/aether3d_build.py doctor
 ```
 
-### 3. Build, Export, Blueprint & QA-Check a `.blendit.py` Part
+### 3. Build a Parametric `.blendit.py` CAD Part
 ```bash
 python3 scripts/aether3d_build.py build examples/01_flanged_bracket.blendit.py \
   --out-dir ./out --stem bracket \
-  --formats glb,stl,3mf,obj \
-  --preset studio --lighting studio_soft --fail-on-qa
+  --formats glb,stl,3mf,obj --preset studio --lighting studio_soft --fail-on-qa
 ```
-Generates `bracket.glb`, `bracket.stl`, `bracket.3mf`, `bracket.obj`, `bracket_blueprint.svg`, `bracket_studio_pbr.png`, and `bracket_qa.json`.
 
-### 4. Path-Trace Any `.glb` or `.scene.json`
+### 4. Simulate XPBD Cloth Draping (Zero Blender Required)
 ```bash
-# Multi-angle AI inspection sheet + live X-mid cutaway + Spatial Truth JSON
+python3 scripts/aether3d_build.py cloth examples/08_cloth_drape_table.cloth.json \
+  --out-dir ./out --stem silk_drape --backend cpp --preset studio --fail-on-qa
+```
+
+### 5. Path-Trace Any `.glb` or Multi-Asset `.scene.json`
+```bash
 python3 scripts/aether3d_build.py render ./out/enclosure.glb ./out/inspect.png \
   --mode sheet --preset studio --clip-plane x=mid --json-out ./out/qa.json
+```
 
-# Clean standalone hero shot (auto-uses Blender Cycles+OIDN if installed, else C++ path tracer)
-python3 scripts/aether3d_build.py render ./out/bracket.glb ./out/hero.png \
-  --mode hero --preset hero --backend auto --lighting studio_dark
+### 6. Validate / Run Tier 2 Modular Blender Recipes
+```bash
+python3 scripts/blender_bridge.py validate examples/09_cycles_compositor_geodesign.blender.json
+python3 scripts/aether3d_build.py model-blender examples/09_cycles_compositor_geodesign.blender.json \
+  --out-dir ./out --stem showcase --engine cycles --preset studio --fail-on-qa
 ```
 
 ## Repository Layout
@@ -61,22 +58,26 @@ Blend-it/
 ├── .github/workflows/ci.yml
 ├── scripts/
 │   ├── cad_kernel.py               # Standalone manifold3d + trimesh CAD kernel & SVG blueprints
-│   ├── aether3d_build.py           # GLB 2.0 loader, Spatial Truth JSON & unified CLI runner
+│   ├── cloth_sim.cpp               # Zero-GPU C++17 XPBD cloth simulator (5 fabric presets)
 │   ├── aether3d_rt.cpp             # C++17 Monte Carlo path tracer, À-Trous denoiser & AgX
-│   └── blender_bridge.py           # Optional Tier 2 headless Blender Cycles + SubD DSL bridge
+│   ├── aether3d_build.py           # Unified CLI runner, GLB 2.0 loader & Spatial Truth QA
+│   ├── blender_bridge.py           # Tier 2 modular headless Blender orchestrator
+│   └── blender_modules/            # 7 plugins: shader, render/comp, modeling/UV, geo_nodes, physics, anim/GP, io
 ├── references/
 │   ├── cad-api.md
+│   ├── cloth-and-physics.md
+│   ├── blender-modules.md
 │   ├── materials-and-realism.md
 │   └── qa-contract.md
-├── examples/                       # 7 canonical .blendit.py, .scene.json & .blender.json templates
-├── tests/                          # CAD kernel, GLB/Spatial, C++ E2E + ASan/UBSan & bridge tests
+├── examples/                       # 9 canonical .blendit.py, .scene.json, .cloth.json & .blender.json templates
+├── tests/                          # 5 test suites (CAD, GLB/Spatial, RT E2E+ASan/UBSan, Cloth+Tier2, Bridge)
 ├── evals/                          # 10-task AI agent benchmark suite & scorer
 └── docs/vision/                    # Non-live long-term architectural roadmap (quarantined)
 ```
 
 ## Note on Native `.step` Export
 
-Tier 1 uses `manifold3d` exact mesh CSG and exports `.glb`, `.stl`, `.3mf`, and `.obj` natively. If exact B-rep `.step` output is needed later, add an optional `build123d`/OCP exporter plugin.
+Tier 1 uses `manifold3d` exact mesh CSG and exports `.glb`, `.stl`, `.3mf`, and `.obj` natively. For native B-rep `.step` output, add an optional `build123d`/OCP backend.
 
 ## License
 

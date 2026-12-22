@@ -1,0 +1,42 @@
+{
+  "name": "silk_tablecloth",
+  "preset": "silk",
+  "width_m": 0.28,
+  "depth_m": 0.28,
+  "nx": 36,
+  "ny": 36,
+  "plane": "xz",
+  "pin": "none",
+  "steps": 120,
+  "substeps": 8,
+  "thickness_m": 0.0024,
+  "self_collision": true,
+  "wind": [
+    0.15,
+    0.0,
+    0.05
+  ],
+  "frames": 60,
+  "material": {
+    "baseColor": [
+      0.68,
+      0.14,
+      0.18,
+      1.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.34,
+    "doubleSided": true
+  },
+  "post_fx": [
+    {
+      "type": "bloom",
+      "threshold": 1.2,
+      "mix": -0.7
+    },
+    {
+      "type": "vignette",
+      "strength": 0.28
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+{
+  "name": "Studio Pedestal with Draped Cloth, Procedural Scatter & Line Art",
+  "units": "mm",
+  "physics_frames": 55,
+  "render": {
+    "engine": "cycles",
+    "lighting": "studio_soft",
+    "view_transform": "AgX",
+    "focal_mm": 65.0,
+    "camera": "36,24",
+    "exposure": 0.1,
+    "dof_fstop": 4.0,
+    "post_fx": [
+      {
+        "type": "bloom",
+        "threshold": 1.15,
+        "mix": -0.65
+      },
+      {
+        "type": "vignette",
+        "strength": 0.25
+      },
+      {
+        "type": "film_grain",
+        "strength": 0.025
+      }
+    ]
+  },
+  "grease_pencil_line_art": {
+    "enabled": false,
+    "thickness": 14,
+    "crease_deg": 135.0
+  },
+  "animation": {
+    "mode": "turntable",
+    "frames": 48,
+    "fps": 24
+  },
+  "force_fields": [
+    {
+      "type": "WIND",
+      "name": "studio_breeze",
+      "location": [
+        -250,
+        0,
+        120
+      ],
+      "rotation_deg": [
+        0,
+        90,
+        0
+      ],
+      "strength": 1.8,
+      "noise": 0.4
+    }
+  ],
+  "objects": [
+    {
+      "name": "pedestal",
+      "primitive": "cylinder",
+      "location": [
+        0,
+        0,
+        50
+      ],
+      "params": {
+        "radius": 52.0,
+        "depth": 100.0,
+        "segments": 64
+      },
+      "material": {
+        "preset": "walnut_wood",
+        "cavity_grime": 0.18
+      },
+      "modifiers": [
+        {
+          "type": "bevel",
+          "width": 3.0,
+          "segments": 4
+        }
+      ],
+      "physics": {
+        "type": "collision",
+        "thickness_outer": 2.0,
+        "friction": 14.0
+      }
+    },
+    {
+      "name": "draped_silk",
+      "primitive": "grid",
+      "location": [
+        0,
+        0,
+        126
+      ],
+      "params": {
+        "size": 240.0,
+        "x_subdivisions": 40,
+        "y_subdivisions": 40
+      },
+      "material": "silk",
+      "physics": {
+        "type": "cloth",
+        "preset": "silk",
+        "pin": "none",
+        "self_collision": true,
+        "quality": 8
+      },
+      "modifiers": [
+        {
+          "type": "solidify",
+          "thickness": 1.2
+        }
+      ]
+    },
+    {
+      "name": "brass_stud_proto",
+      "primitive": "ico_sphere",
+      "location": [
+        400,
+        0,
+        0
+      ],
+      "params": {
+        "radius": 2.5,
+        "subdivisions": 2
+      },
+      "material": "raw_brass",
+      "is_cutter": true
+    },
+    {
+      "name": "base_plinth",
+      "primitive": "cube",
+      "size": [
+        220,
+        220,
+        12
+      ],
+      "location": [
+        0,
+        0,
+        -6
+      ],
+      "material": "anodized_black",
+      "modifiers": [
+        {
+          "type": "bevel",
+          "width": 2.0,
+          "segments": 3
+        }
+      ],
+      "geo_nodes": {
+        "preset": "scatter_on_surface",
+        "instance_object": "brass_stud_proto",
+        "min_distance": 35.0,
+        "density": 80.0,
+        "scale": 1.0,
+        "keep_base": true
+      }
+    }
+  ]
+}
