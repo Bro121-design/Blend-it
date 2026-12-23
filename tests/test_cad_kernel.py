@@ -99,11 +99,17 @@ class TestBlendItCADKernel(unittest.TestCase):
 
             cad.export_glb(glb)
             cad.export_cad_mesh(stl, "stl")
-            cad.export_cad_mesh(m3f, "3mf")
+            expected = [glb, stl, obj, svg]
+            try:
+                import networkx, lxml  # noqa: F401
+                cad.export_cad_mesh(m3f, "3mf")
+                expected.append(m3f)
+            except ImportError:
+                pass
             cad.export_cad_mesh(obj, "obj")
             cad.export_blueprint_svg(svg, stem="test_part")
 
-            for p in (glb, stl, m3f, obj, svg):
+            for p in expected:
                 self.assertTrue(os.path.exists(p) and os.path.getsize(p) > 200, f"Missing/tiny output: {p}")
 
             # Verify GLB header, extensions & meter scale (80 mm -> 0.080 m, Z-up 15.2 mm -> Y-up 0.0152 m)

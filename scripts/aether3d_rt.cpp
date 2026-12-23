@@ -19,6 +19,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef A3D_USE_ZLIB
+#include <zlib.h>
+#endif
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <immintrin.h>
@@ -2077,6 +2080,564 @@ struct TemporalHistory {
     std::vector<uint8_t> hitMask;
 };
 
+
+// ============================================================================
+// Blend It v6.0: Ultra-Fast Shadow-Mapped PBR Software Rasterizer + Fast PNG
+// ============================================================================
+
+struct RasterTri {
+    Vec3 v0, v1, v2;
+    Vec3 n0, n1, n2;
+    Vec3 geoN;
+    uint32_t matId = 0;
+    uint32_t partId = 0;
+};
+
+struct RasterScene {
+    std::vector<RasterTri> tris;
+    std::vector<Material> mats;
+    Vec3 normMin{-0.5f, 0.0f, -0.5f};
+    Vec3 normMax{0.5f, 1.0f, 0.5f};
+    Vec3 worldMin{-0.5f, 0.0f, -0.5f};
+    Vec3 worldMax{0.5f, 1.0f, 0.5f};
+    float worldScale = 1.0f;
+};
+
+struct ShadowMap {
+    int res = 512;
+    std::vector<float> depth;
+    Vec3 lightDir;
+    Vec3 right, up, center;
+    float halfExtent = 1.0f;
+
+    void build(const RasterScene& sc, const Vec3& keyDir, int resolution = 512) {
+        res = resolution;
+        depth.assign(static_cast<size_t>(res) * res, 1e30f);
+        lightDir = normalize(keyDir);
+        Vec3 worldUp = std::abs(lightDir.y) > 0.95f ? Vec3(1.0f, 0.0f, 0.0f) : Vec3(0.0f, 1.0f, 0.0f);
+        right = normalize(cross(worldUp, lightDir));
+        up = cross(lightDir, right);
+        center = (sc.normMin + sc.normMax) * 0.5f;
+        Vec3 ext = (sc.normMax - sc.normMin) * 0.5f;
+        float rad = std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z) + 0.25f;
+        halfExtent = std::max(rad * 1.15f, 0.35f);
+
+        const float invSpan = 0.5f * static_cast<float>(res) / halfExtent;
+        const float halfRes = 0.5f * static_cast<float>(res);
+
+        for (const auto& t : sc.tris) {
+            auto proj = [&](const Vec3& p, float& sx, float& sy, float& sz) {
+                Vec3 r = p - center;
+                sx = dot(r, right) * invSpan + halfRes;
+                sy = dot(r, up) * invSpan + halfRes;
+                sz = -dot(r, lightDir);
+            };
+            float x0, y0, z0, x1, y1, z1, x2, y2, z2;
+            proj(t.v0, x0, y0, z0);
+            proj(t.v1, x1, y1, z1);
+            proj(t.v2, x2, y2, z2);
+
+            float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+            if (std::abs(area) < 1e-5f) continue;
+            float invArea = 1.0f / area;
+
+            int minX = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
+            int maxX = std::min(res - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+            int minY = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
+            int maxY = std::min(res - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+            if (minX > maxX || minY > maxY) continue;
+
+            float dy12 = y1 - y2, dx12 = x2 - x1;
+            float dy20 = y2 - y0, dx20 = x0 - x2;
+            float dy01 = y0 - y1, dx01 = x1 - x0;
+            bool flip = (area < 0.0f);
+
+            for (int py = minY; py <= maxY; ++py) {
+                float fy = static_cast<float>(py) + 0.5f;
+                float fx0 = static_cast<float>(minX) + 0.5f;
+                float w0 = (fx0 - x1) * dy12 + (fy - y1) * dx12;
+                float w1 = (fx0 - x2) * dy20 + (fy - y2) * dx20;
+                float w2 = (fx0 - x0) * dy01 + (fy - y0) * dx01;
+                float* row = depth.data() + static_cast<size_t>(py) * res;
+                for (int px = minX; px <= maxX; ++px) {
+                    bool inside = flip ? (w0 <= 0.0f && w1 <= 0.0f && w2 <= 0.0f)
+                                       : (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f);
+                    if (inside) {
+                        float b0 = w0 * invArea;
+                        float b1 = w1 * invArea;
+                        float b2 = 1.0f - b0 - b1;
+                        float z = b0 * z0 + b1 * z1 + b2 * z2;
+                        if (z < row[px]) row[px] = z;
+                    }
+                    w0 += dy12;
+                    w1 += dy20;
+                    w2 += dy01;
+                }
+            }
+        }
+    }
+
+    inline float samplePCF(const Vec3& worldP, float bias) const {
+        Vec3 r = worldP - center;
+        float invSpan = 0.5f * static_cast<float>(res) / halfExtent;
+        float sx = dot(r, right) * invSpan + 0.5f * static_cast<float>(res) - 0.5f;
+        float sy = dot(r, up) * invSpan + 0.5f * static_cast<float>(res) - 0.5f;
+        float sz = -dot(r, lightDir) - bias;
+        int x0 = static_cast<int>(std::floor(sx));
+        int y0 = static_cast<int>(std::floor(sy));
+        if (x0 < 0 || y0 < 0 || x0 >= res - 1 || y0 >= res - 1) return 1.0f;
+        float fx = sx - static_cast<float>(x0);
+        float fy = sy - static_cast<float>(y0);
+        auto tap = [&](int x, int y) -> float {
+            float d = depth[static_cast<size_t>(y) * res + x];
+            return (sz <= d) ? 1.0f : 0.0f;
+        };
+        float s00 = tap(x0, y0);
+        float s10 = tap(x0 + 1, y0);
+        float s01 = tap(x0, y0 + 1);
+        float s11 = tap(x0 + 1, y0 + 1);
+        return lerpf(lerpf(s00, s10, fx), lerpf(s01, s11, fx), fy);
+    }
+};
+
+static void renderRasterTile(const RasterScene& sc, const ShadowMap& smap, const StudioRig& rig,
+                             const Camera& cam, bool diagMode,
+                             std::vector<uint8_t>& outRgb, TileStats* stats = nullptr) {
+    const int W = cam.width;
+    const int H = cam.height;
+    const size_t N = static_cast<size_t>(W) * H;
+    outRgb.resize(N * 3u);
+
+    std::vector<float> zbuf(N, 1e30f);
+    std::vector<int32_t> triBuf(N, -1);
+    std::vector<float> b1Buf(N, 0.0f);
+    std::vector<float> b2Buf(N, 0.0f);
+
+    const float invFovX = 1.0f / cam.fovScaleX;
+    const float invFovY = 1.0f / cam.fovScaleY;
+    const float halfW = 0.5f * static_cast<float>(W);
+    const float halfH = 0.5f * static_cast<float>(H);
+
+    for (int ti = 0; ti < static_cast<int>(sc.tris.size()); ++ti) {
+        const RasterTri& t = sc.tris[ti];
+        Vec3 r0 = t.v0 - cam.pos;
+        Vec3 r1 = t.v1 - cam.pos;
+        Vec3 r2 = t.v2 - cam.pos;
+        float z0 = dot(r0, cam.fwd);
+        float z1 = dot(r1, cam.fwd);
+        float z2 = dot(r2, cam.fwd);
+        if (z0 <= 1e-4f || z1 <= 1e-4f || z2 <= 1e-4f) continue;
+
+        float iz0 = 1.0f / z0, iz1 = 1.0f / z1, iz2 = 1.0f / z2;
+        float x0 = (dot(r0, cam.right) * iz0 * invFovX + 1.0f) * halfW;
+        float y0 = (1.0f - dot(r0, cam.up) * iz0 * invFovY) * halfH;
+        float x1 = (dot(r1, cam.right) * iz1 * invFovX + 1.0f) * halfW;
+        float y1 = (1.0f - dot(r1, cam.up) * iz1 * invFovY) * halfH;
+        float x2 = (dot(r2, cam.right) * iz2 * invFovX + 1.0f) * halfW;
+        float y2 = (1.0f - dot(r2, cam.up) * iz2 * invFovY) * halfH;
+
+        float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if (std::abs(area) < 1e-5f) continue;
+        float invArea = 1.0f / area;
+        bool flip = (area < 0.0f);
+
+        int minX = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
+        int maxX = std::min(W - 1, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+        int minY = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
+        int maxY = std::min(H - 1, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+        if (minX > maxX || minY > maxY) continue;
+
+        float dy12 = y1 - y2, dx12 = x2 - x1;
+        float dy20 = y2 - y0, dx20 = x0 - x2;
+        float dy01 = y0 - y1, dx01 = x1 - x0;
+
+        for (int py = minY; py <= maxY; ++py) {
+            float fy = static_cast<float>(py) + 0.5f;
+            float fx0 = static_cast<float>(minX) + 0.5f;
+            float w0 = (fx0 - x1) * dy12 + (fy - y1) * dx12;
+            float w1 = (fx0 - x2) * dy20 + (fy - y2) * dx20;
+            float w2 = (fx0 - x0) * dy01 + (fy - y0) * dx01;
+            size_t rowOff = static_cast<size_t>(py) * W;
+            for (int px = minX; px <= maxX; ++px) {
+                bool inside = flip ? (w0 <= 0.0f && w1 <= 0.0f && w2 <= 0.0f)
+                                   : (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f);
+                if (inside) {
+                    float a0 = w0 * invArea;
+                    float a1 = w1 * invArea;
+                    float a2 = 1.0f - a0 - a1;
+                    float invZ = a0 * iz0 + a1 * iz1 + a2 * iz2;
+                    float z = 1.0f / std::max(invZ, 1e-8f);
+                    size_t idx = rowOff + px;
+                    if (z < zbuf[idx]) {
+                        zbuf[idx] = z;
+                        triBuf[idx] = ti;
+                        b1Buf[idx] = (a1 * iz1) * z;
+                        b2Buf[idx] = (a2 * iz2) * z;
+                    }
+                }
+                w0 += dy12;
+                w1 += dy20;
+                w2 += dy01;
+            }
+        }
+    }
+
+    Vec3 keyDir = smap.lightDir;
+    Vec3 fillDir = normalize(Vec3(-0.62f, 0.48f, 0.36f));
+    Vec3 rimDir = normalize(Vec3(-0.25f, 0.55f, -0.80f));
+    unsigned int nThreads = std::max(1u, std::thread::hardware_concurrency());
+    std::vector<TileStats> tStats(nThreads);
+    std::vector<std::thread> threads;
+    threads.reserve(nThreads);
+
+    auto shadeRows = [&](unsigned int tid, int y0, int y1) {
+        TileStats ls;
+        ls.tileW = W; ls.tileH = H;
+        for (int y = y0; y < y1; ++y) {
+            float ndcY = (1.0f - (static_cast<float>(y) + 0.5f) / static_cast<float>(H) * 2.0f) * cam.fovScaleY;
+            for (int x = 0; x < W; ++x) {
+                size_t idx = static_cast<size_t>(y) * W + x;
+                float ndcX = ((static_cast<float>(x) + 0.5f) / static_cast<float>(W) * 2.0f - 1.0f) * cam.fovScaleX;
+                Vec3 rd = normalize(cam.fwd + cam.right * ndcX + cam.up * ndcY);
+
+                int32_t ti = triBuf[idx];
+                Vec3 col;
+                if (ti >= 0) {
+                    const RasterTri& t = sc.tris[ti];
+                    float bu = clampf(b1Buf[idx], 0.0f, 1.0f);
+                    float bv = clampf(b2Buf[idx], 0.0f, 1.0f);
+                    float bw = std::max(0.0f, 1.0f - bu - bv);
+                    Vec3 p = t.v0 * bw + t.v1 * bu + t.v2 * bv;
+                    Vec3 n = normalize(t.n0 * bw + t.n1 * bu + t.n2 * bv);
+                    Vec3 gn = t.geoN;
+                    bool backFace = dot(gn, rd) > 0.0f;
+                    const Material& mat = (t.matId < sc.mats.size()) ? sc.mats[t.matId] : sc.mats[0];
+                    if (backFace && !mat.doubleSided()) ls.backfacePixels++;
+                    if (backFace) { n = -n; gn = -gn; }
+
+                    float zc = zbuf[idx];
+                    float ao = 1.0f;
+                    float edgeFactor = 0.0f;
+                    if (x > 0 && x + 1 < W && y > 0 && y + 1 < H) {
+                        float zl = zbuf[idx - 1], zr = zbuf[idx + 1];
+                        float zu = zbuf[idx - W], zd = zbuf[idx + W];
+                        int occ = 0;
+                        float thresh = 0.012f * zc;
+                        if (zl < zc - thresh) occ++;
+                        if (zr < zc - thresh) occ++;
+                        if (zu < zc - thresh) occ++;
+                        if (zd < zc - thresh) occ++;
+                        ao = 1.0f - 0.11f * static_cast<float>(occ);
+                        float maxJump = std::max({std::abs(zl - zc), std::abs(zr - zc), std::abs(zu - zc), std::abs(zd - zc)});
+                        if (maxJump > 0.045f * zc) edgeFactor = 0.28f;
+                        if (diagMode) {
+                            int32_t tl = triBuf[idx - 1], tu = triBuf[idx - W];
+                            if (tl >= 0 && dot(sc.tris[tl].geoN, gn) < 0.86f) edgeFactor = 0.72f;
+                            if (tu >= 0 && dot(sc.tris[tu].geoN, gn) < 0.86f) edgeFactor = 0.72f;
+                        }
+                    }
+
+                    if (diagMode) {
+                        float h = std::fmod(static_cast<float>(t.partId) * 0.6180339f + 0.12f, 1.0f);
+                        Vec3 pCol = {
+                            0.45f + 0.40f * std::cos(6.28318f * (h + 0.00f)),
+                            0.45f + 0.40f * std::cos(6.28318f * (h + 0.33f)),
+                            0.45f + 0.40f * std::cos(6.28318f * (h + 0.67f))
+                        };
+                        float ndl = 0.35f + 0.65f * std::max(0.0f, dot(n, keyDir));
+                        col = pCol * (ndl * ao);
+                        col = lerpv(col, Vec3(0.05f, 0.06f, 0.08f), edgeFactor);
+                    } else {
+                        Vec3 V = -rd;
+                        float ndv = std::max(0.001f, dot(n, V));
+                        float ndl = std::max(0.0f, dot(n, keyDir));
+                        float bias = lerpf(0.009f, 0.0025f, ndl);
+                        float sh = smap.samplePCF(p + gn * 0.003f, bias);
+                        float rough = clampf(mat.roughness, 0.08f, 0.96f);
+                        float metal = clampf(mat.metallic, 0.0f, 1.0f);
+
+                        Vec3 F0 = lerpv(Vec3(0.04f, 0.04f, 0.04f), mat.baseColor, metal);
+                        Vec3 H = normalize(keyDir + V);
+                        float ndh = std::max(0.0f, dot(n, H));
+                        float vdh = std::max(0.0f, dot(V, H));
+                        float a = rough * rough;
+                        float a2 = a * a;
+                        float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+                        float D = a2 / (PI * denom * denom + 1e-6f);
+                        float k = (rough + 1.0f) * (rough + 1.0f) * 0.125f;
+                        float G = (ndv / (ndv * (1.0f - k) + k)) * (ndl / (ndl * (1.0f - k) + k + 1e-6f));
+                        float omv = 1.0f - vdh;
+                        float omv2 = omv * omv;
+                        Vec3 F = F0 + (Vec3(1.0f, 1.0f, 1.0f) - F0) * (omv2 * omv2 * omv);
+                        Vec3 spec = F * (D * G / (4.0f * ndv * ndl + 1e-4f));
+                        Vec3 kd = (Vec3(1.0f, 1.0f, 1.0f) - F) * (1.0f - metal);
+                        Vec3 direct = (kd * mat.baseColor * (1.0f / PI) + spec) * (ndl * sh * 3.1f);
+
+                        float fillNdl = std::max(0.0f, dot(n, fillDir));
+                        float omndv = 1.0f - ndv;
+                        float rim = (omndv * omndv * omndv) * std::max(0.15f, dot(n, rimDir));
+                        Vec3 R = reflect(rd, n);
+                        // Fast analytic studio softbox reflection (no expensive env loop)
+                        float skyT = clampf(R.y * 0.5f + 0.5f, 0.0f, 1.0f);
+                        float softbox = (R.y > 0.35f && R.x > -0.2f && R.x < 0.75f) ? 1.55f : 0.0f;
+                        Vec3 envCol = lerpv(Vec3(0.24f, 0.26f, 0.30f), Vec3(0.95f, 0.97f, 1.02f), skyT * skyT) + Vec3(softbox, softbox * 0.98f, softbox * 0.94f);
+                        Vec3 env = envCol * lerpf(0.22f, 0.88f, metal) * (1.0f - 0.50f * rough);
+                        Vec3 amb = mat.baseColor * (0.14f + 0.22f * fillNdl) * (1.0f - 0.72f * metal);
+                        col = (direct + amb + env * lerpv(Vec3(1, 1, 1), mat.baseColor, metal) + Vec3(0.45f, 0.48f, 0.54f) * (rim * 0.45f)) * ao + mat.emissive;
+                        col = col * (1.0f - edgeFactor * 0.35f);
+                    }
+
+                    ls.meshPixels++;
+                    ls.minX = std::min(ls.minX, x); ls.maxX = std::max(ls.maxX, x);
+                    ls.minY = std::min(ls.minY, y); ls.maxY = std::max(ls.maxY, y);
+                } else {
+                    if (!diagMode && rd.y < -1e-4f) {
+                        float tFloor = -cam.pos.y / rd.y;
+                        Vec3 fp = cam.pos + rd * tFloor;
+                        float r2 = fp.x * fp.x + fp.z * fp.z;
+                        if (r2 < 14.0f) {
+                            float sh = smap.samplePCF(fp + Vec3(0.0f, 0.002f, 0.0f), 0.004f);
+                            float shadowTone = lerpf(0.40f, 1.0f, sh);
+                            float vig = clampf(1.0f - r2 * 0.055f, 0.68f, 1.0f);
+                            col = rig.floorAlbedo * (shadowTone * (std::max(0.0f, keyDir.y) * 0.95f + 0.42f) * vig);
+                        } else {
+                            float gy = clampf(static_cast<float>(y) / static_cast<float>(H), 0.0f, 1.0f);
+                            col = lerpv(Vec3(0.56f, 0.59f, 0.64f), Vec3(0.76f, 0.78f, 0.81f), gy);
+                        }
+                    } else if (diagMode) {
+                        float gy = static_cast<float>(y) / static_cast<float>(H);
+                        col = lerpv(Vec3(0.92f, 0.94f, 0.96f), Vec3(0.84f, 0.87f, 0.91f), gy);
+                    } else {
+                        float gy = clampf(static_cast<float>(y) / static_cast<float>(H), 0.0f, 1.0f);
+                        col = lerpv(Vec3(0.56f, 0.59f, 0.64f), Vec3(0.76f, 0.78f, 0.81f), gy);
+                    }
+                }
+
+                static uint8_t srgbLut[1025];
+                static bool lutInit = []() {
+                    for (int i = 0; i <= 1024; ++i) {
+                        float lin = static_cast<float>(i) * (1.0f / 1024.0f);
+                        srgbLut[i] = static_cast<uint8_t>(clampf(linearToSrgb(lin) * 255.0f + 0.5f, 0.0f, 255.0f));
+                    }
+                    return true;
+                }();
+                (void)lutInit;
+                Vec3 xCol = col * 1.05f;
+                auto acesFast = [](float v) {
+                    return clampf((v * (2.51f * v + 0.03f)) / (v * (2.43f * v + 0.59f) + 0.14f), 0.0f, 1.0f);
+                };
+                Vec3 c{acesFast(xCol.x), acesFast(xCol.y), acesFast(xCol.z)};
+                ls.lumaSum += luma(c);
+                ls.totalPixels++;
+                ls.totalSamples++;
+                size_t off = idx * 3u;
+                outRgb[off + 0] = srgbLut[static_cast<int>(clampf(c.x, 0.0f, 1.0f) * 1024.0f)];
+                outRgb[off + 1] = srgbLut[static_cast<int>(clampf(c.y, 0.0f, 1.0f) * 1024.0f)];
+                outRgb[off + 2] = srgbLut[static_cast<int>(clampf(c.z, 0.0f, 1.0f) * 1024.0f)];
+            }
+        }
+        tStats[tid] = ls;
+    };
+
+    int rowsPerThread = (H + static_cast<int>(nThreads) - 1) / static_cast<int>(nThreads);
+    for (unsigned int tid = 0; tid < nThreads; ++tid) {
+        int y0 = static_cast<int>(tid) * rowsPerThread;
+        int y1 = std::min(H, y0 + rowsPerThread);
+        if (y0 < y1) threads.emplace_back(shadeRows, tid, y0, y1);
+    }
+    for (auto& th : threads) th.join();
+
+    if (stats) {
+        TileStats agg;
+        agg.tileW = W; agg.tileH = H;
+        for (const auto& ts : tStats) {
+            agg.totalPixels += ts.totalPixels; agg.meshPixels += ts.meshPixels;
+            agg.backfacePixels += ts.backfacePixels; agg.totalSamples += ts.totalSamples;
+            agg.lumaSum += ts.lumaSum;
+            if (ts.maxX >= 0) {
+                agg.minX = std::min(agg.minX, ts.minX); agg.maxX = std::max(agg.maxX, ts.maxX);
+                agg.minY = std::min(agg.minY, ts.minY); agg.maxY = std::max(agg.maxY, ts.maxY);
+            }
+        }
+        *stats = agg;
+    }
+}
+
+static uint32_t pngCrc32(const uint8_t* data, size_t len) {
+    static uint32_t tbl[256];
+    static bool inited = false;
+    if (!inited) {
+        for (uint32_t n = 0; n < 256; ++n) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+            tbl[n] = c;
+        }
+        inited = true;
+    }
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < len; ++i) c = tbl[(c ^ data[i]) & 0xffu] ^ (c >> 8);
+    return c ^ 0xffffffffu;
+}
+
+static bool writeFastPNG(const std::string& path, int W, int H, const std::vector<uint8_t>& rgb) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return false;
+    auto putBE32 = [&](uint32_t v) {
+        uint8_t b[4] = {
+            static_cast<uint8_t>((v >> 24) & 0xff), static_cast<uint8_t>((v >> 16) & 0xff),
+            static_cast<uint8_t>((v >> 8) & 0xff), static_cast<uint8_t>(v & 0xff)
+        };
+        out.write(reinterpret_cast<const char*>(b), 4);
+    };
+    auto writeChunk = [&](const char type[4], const uint8_t* payload, size_t len) {
+        putBE32(static_cast<uint32_t>(len));
+        out.write(type, 4);
+        if (len > 0) out.write(reinterpret_cast<const char*>(payload), static_cast<std::streamsize>(len));
+        std::vector<uint8_t> crcBuf(4 + len);
+        std::memcpy(crcBuf.data(), type, 4);
+        if (len > 0) std::memcpy(crcBuf.data() + 4, payload, len);
+        putBE32(pngCrc32(crcBuf.data(), crcBuf.size()));
+    };
+
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    out.write(reinterpret_cast<const char*>(sig), 8);
+
+    uint8_t ihdr[13] = {
+        static_cast<uint8_t>((W >> 24) & 0xff), static_cast<uint8_t>((W >> 16) & 0xff),
+        static_cast<uint8_t>((W >> 8) & 0xff), static_cast<uint8_t>(W & 0xff),
+        static_cast<uint8_t>((H >> 24) & 0xff), static_cast<uint8_t>((H >> 16) & 0xff),
+        static_cast<uint8_t>((H >> 8) & 0xff), static_cast<uint8_t>(H & 0xff),
+        8, 2, 0, 0, 0
+    };
+    writeChunk("IHDR", ihdr, 13);
+
+    size_t rowBytes = static_cast<size_t>(W) * 3u;
+    std::vector<uint8_t> raw(static_cast<size_t>(H) * (rowBytes + 1u));
+    for (int y = 0; y < H; ++y) {
+        uint8_t* dst = raw.data() + static_cast<size_t>(y) * (rowBytes + 1u);
+        dst[0] = 0;
+        std::memcpy(dst + 1, rgb.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
+    }
+
+    std::vector<uint8_t> zbuf;
+#ifdef A3D_USE_ZLIB
+    uLongf zlen = compressBound(static_cast<uLong>(raw.size()));
+    zbuf.resize(zlen);
+    if (compress2(zbuf.data(), &zlen, raw.data(), static_cast<uLong>(raw.size()), Z_BEST_SPEED) != Z_OK) return false;
+    zbuf.resize(zlen);
+#else
+    zbuf.reserve(raw.size() + (raw.size() / 65535u + 1u) * 5u + 6u);
+    zbuf.push_back(0x78); zbuf.push_back(0x01);
+    uint32_t s1 = 1, s2 = 0;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t chunk = std::min<size_t>(65535u, raw.size() - pos);
+        bool last = (pos + chunk >= raw.size());
+        zbuf.push_back(last ? 0x01 : 0x00);
+        uint16_t len16 = static_cast<uint16_t>(chunk);
+        uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zbuf.push_back(len16 & 0xff); zbuf.push_back((len16 >> 8) & 0xff);
+        zbuf.push_back(nlen16 & 0xff); zbuf.push_back((nlen16 >> 8) & 0xff);
+        for (size_t i = 0; i < chunk; ++i) {
+            uint8_t b = raw[pos + i];
+            zbuf.push_back(b);
+            s1 = (s1 + b) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        pos += chunk;
+    }
+    uint32_t adler = (s2 << 16) | s1;
+    zbuf.push_back((adler >> 24) & 0xff); zbuf.push_back((adler >> 16) & 0xff);
+    zbuf.push_back((adler >> 8) & 0xff); zbuf.push_back(adler & 0xff);
+#endif
+    writeChunk("IDAT", zbuf.data(), zbuf.size());
+    writeChunk("IEND", nullptr, 0);
+    return out.good();
+}
+
+static bool loadA3DMToRaster(const std::string& path, RasterScene& sc) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    char magic[4] = {0};
+    in.read(magic, 4);
+    if (!in.good() || std::memcmp(magic, "A3DM", 4) != 0) return false;
+    uint32_t ver = 0, nTris = 0, nMats = 0, nTexs = 0, flags = 0;
+    in.read(reinterpret_cast<char*>(&ver), 4);
+    in.read(reinterpret_cast<char*>(&nTris), 4);
+    in.read(reinterpret_cast<char*>(&nMats), 4);
+    in.read(reinterpret_cast<char*>(&nTexs), 4);
+    in.read(reinterpret_cast<char*>(&flags), 4);
+    if (!in.good() || ver != 2) return false;
+    for (uint32_t i = 0; i < nTexs; ++i) {
+        uint32_t w = 0, h = 0, ch = 0, isSrgb = 1;
+        in.read(reinterpret_cast<char*>(&w), 4);
+        in.read(reinterpret_cast<char*>(&h), 4);
+        in.read(reinterpret_cast<char*>(&ch), 4);
+        in.read(reinterpret_cast<char*>(&isSrgb), 4);
+        in.seekg(static_cast<std::streamoff>(static_cast<size_t>(w) * h * 4u), std::ios::cur);
+    }
+    sc.mats.resize(nMats);
+    for (uint32_t i = 0; i < nMats; ++i) {
+        uint32_t raw[16];
+        in.read(reinterpret_cast<char*>(raw), sizeof(raw));
+        if (!in.good()) return false;
+        auto f = [&](int k) { float v; std::memcpy(&v, &raw[k], 4); return v; };
+        Material& m = sc.mats[i];
+        m.baseColor = {f(0), f(1), f(2)};
+        m.alpha = f(3);
+        m.emissive = {f(4), f(5), f(6)};
+        m.metallic = f(7);
+        m.roughness = f(8);
+        m.transmission = f(9);
+        m.ior = f(10);
+        m.clearcoat = f(11);
+        m.flags = raw[14];
+    }
+    if (sc.mats.empty()) sc.mats.push_back(Material{});
+
+    sc.tris.reserve(nTris);
+    sc.worldMin = Vec3(1e30f, 1e30f, 1e30f);
+    sc.worldMax = Vec3(-1e30f, -1e30f, -1e30f);
+    for (uint32_t i = 0; i < nTris; ++i) {
+        uint32_t raw[29];
+        in.read(reinterpret_cast<char*>(raw), sizeof(raw));
+        if (!in.good()) return false;
+        auto f = [&](int k) { float v; std::memcpy(&v, &raw[k], 4); return v; };
+        RasterTri rt;
+        rt.v0 = {f(0), f(1), f(2)};
+        rt.v1 = {f(3), f(4), f(5)};
+        rt.v2 = {f(6), f(7), f(8)};
+        Vec3 gn = cross(rt.v1 - rt.v0, rt.v2 - rt.v0);
+        if (lengthSq(gn) < 1e-24f) continue;
+        rt.geoN = normalize(gn);
+        rt.n0 = normalize({f(9), f(10), f(11)});
+        rt.n1 = normalize({f(12), f(13), f(14)});
+        rt.n2 = normalize({f(15), f(16), f(17)});
+        rt.matId = raw[27];
+        rt.partId = raw[28];
+        sc.worldMin = vmin(sc.worldMin, vmin(rt.v0, vmin(rt.v1, rt.v2)));
+        sc.worldMax = vmax(sc.worldMax, vmax(rt.v0, vmax(rt.v1, rt.v2)));
+        sc.tris.push_back(rt);
+    }
+    if (sc.tris.empty()) return true;
+    Vec3 sz = sc.worldMax - sc.worldMin;
+    sc.worldScale = std::max({sz.x, sz.y, sz.z, 1e-6f});
+    Vec3 origin((sc.worldMin.x + sc.worldMax.x) * 0.5f, sc.worldMin.y, (sc.worldMin.z + sc.worldMax.z) * 0.5f);
+    float invS = 1.0f / sc.worldScale;
+    for (auto& t : sc.tris) {
+        t.v0 = (t.v0 - origin) * invS;
+        t.v1 = (t.v1 - origin) * invS;
+        t.v2 = (t.v2 - origin) * invS;
+    }
+    sc.normMin = (sc.worldMin - origin) * invS;
+    sc.normMax = (sc.worldMax - origin) * invS;
+    return true;
+}
+
+static bool hasPngExt(const std::string& p) {
+    return p.size() >= 4 && (p.substr(p.size() - 4) == ".png" || p.substr(p.size() - 4) == ".PNG");
+}
+
 // Ultra-Fast Instant Preview Renderer (--preset instant): 1-spp PBR + BVH4 key shadow + contact silhouette
 // Designed for millisecond 4-view previews while keeping true ray-traced shadows
 static void renderInstantTile(const BVH& bvh, const StudioRig& rig, const Camera& cam, const ClipPlane& clip,
@@ -2835,8 +3396,11 @@ static int aether3d_main_impl(int argc, char** argv) {
     int spp = 16;
     int maxBounces = 3;
     bool denoise = true;
+    bool rasterMode = (preset == "raster");
     bool instantMode = (preset == "instant");
-    if (instantMode) {
+    if (rasterMode) {
+        tileSz = 320; spp = 1; maxBounces = 1; denoise = false;
+    } else if (instantMode) {
         tileSz = 320; spp = 1; maxBounces = 1; denoise = false;
     } else if (preset == "draft") {
         tileSz = 320; spp = 4; maxBounces = 2; denoise = true;
@@ -2849,6 +3413,100 @@ static int aether3d_main_impl(int argc, char** argv) {
     if (sizeOverride > 0) tileSz = std::max(64, std::min(2048, sizeOverride));
 
     auto t0 = std::chrono::steady_clock::now();
+
+    if (rasterMode) {
+        RasterScene rsc;
+        if (!loadA3DMToRaster(meshPath, rsc)) return 2;
+        StudioRig rig = StudioRig::build(lighting);
+        Vec3 keyDir = !rig.lights.empty() ? normalize(rig.lights[0].center - Vec3(0.0f, 0.32f, 0.0f))
+                                          : normalize(Vec3(0.55f, 0.85f, 0.42f));
+        ShadowMap smap;
+        smap.build(rsc, keyDir, 512);
+
+        int outW = (widthOverride > 0) ? std::max(64, std::min(3840, widthOverride)) : tileSz;
+        int outH = (heightOverride > 0) ? std::max(64, std::min(2160, heightOverride)) : tileSz;
+        std::vector<uint8_t> finalBuf;
+        TileStats mainStats;
+
+        if (mode == "hero") {
+            Camera cam = Camera::autoFrame(rsc.normMin, rsc.normMax, camAz, camEl, focalMm, 0.0f, outW, outH);
+            renderRasterTile(rsc, smap, rig, cam, false, finalBuf, &mainStats);
+        } else if (mode == "turnaround") {
+            outW = tileSz * 4; outH = tileSz;
+            finalBuf.assign(static_cast<size_t>(outW) * outH * 3u, 0);
+            const float azs[4] = {camAz, camAz + 90.0f, camAz + 180.0f, camAz + 270.0f};
+            const float els[4] = {camEl, camEl, camEl, 55.0f};
+            for (int i = 0; i < 4; ++i) {
+                Camera cam = Camera::autoFrame(rsc.normMin, rsc.normMax, azs[i], els[i], focalMm, 0.0f, tileSz, tileSz);
+                std::vector<uint8_t> tile;
+                TileStats ts;
+                renderRasterTile(rsc, smap, rig, cam, false, tile, &ts);
+                blitTile(finalBuf, outW, i * tileSz, 0, tile, tileSz, tileSz);
+                if (i == 0) mainStats = ts;
+            }
+        } else {
+            outW = tileSz * 4; outH = tileSz;
+            finalBuf.assign(static_cast<size_t>(outW) * outH * 3u, 0);
+            Camera cFront = Camera::autoFrame(rsc.normMin, rsc.normMax, camAz, camEl, focalMm, 0.0f, tileSz, tileSz);
+            Camera cRear  = Camera::autoFrame(rsc.normMin, rsc.normMax, camAz + 180.0f, camEl, focalMm, 0.0f, tileSz, tileSz);
+            Camera cTop   = Camera::autoFrame(rsc.normMin, rsc.normMax, camAz, 72.0f, focalMm, 0.0f, tileSz, tileSz);
+            std::vector<uint8_t> tFront, tRear, tTop, tDiag;
+            TileStats sFront, sRear, sDiag;
+            renderRasterTile(rsc, smap, rig, cFront, false, tFront, &sFront);
+            renderRasterTile(rsc, smap, rig, cRear,  false, tRear,  &sRear);
+            renderRasterTile(rsc, smap, rig, cTop,   false, tTop,   nullptr);
+            renderRasterTile(rsc, smap, rig, cFront, true,  tDiag,  &sDiag);
+            blitTile(finalBuf, outW, 0 * tileSz, 0, tFront, tileSz, tileSz);
+            blitTile(finalBuf, outW, 1 * tileSz, 0, tRear,  tileSz, tileSz);
+            blitTile(finalBuf, outW, 2 * tileSz, 0, tTop,   tileSz, tileSz);
+            blitTile(finalBuf, outW, 3 * tileSz, 0, tDiag,  tileSz, tileSz);
+            mainStats = sFront;
+            mainStats.backfacePixels = std::max({sFront.backfacePixels, sRear.backfacePixels, sDiag.backfacePixels});
+        }
+
+        bool wrote = hasPngExt(outPath) ? writeFastPNG(outPath, outW, outH, finalBuf)
+                                        : writePPM(outPath, outW, outH, finalBuf);
+        if (!wrote) return 3;
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (!metricsPath.empty()) {
+            double frameCov = mainStats.totalPixels > 0 ? (100.0 * mainStats.meshPixels / mainStats.totalPixels) : 0.0;
+            double backPct  = mainStats.meshPixels > 0 ? (100.0 * mainStats.backfacePixels / mainStats.meshPixels) : 0.0;
+            double meanLum  = mainStats.totalPixels > 0 ? (mainStats.lumaSum / mainStats.totalPixels) : 0.0;
+            double bboxSpanPct = 0.0;
+            if (mainStats.maxX >= 0 && mainStats.tileW > 0 && mainStats.tileH > 0) {
+                bboxSpanPct = std::max(100.0 * (mainStats.maxX - mainStats.minX + 1) / mainStats.tileW,
+                                       100.0 * (mainStats.maxY - mainStats.minY + 1) / mainStats.tileH);
+            }
+            Vec3 sz = rsc.worldMax - rsc.worldMin;
+            std::ofstream mf(metricsPath);
+            mf << std::fixed << std::setprecision(4);
+            mf << "{\n"
+               << "  \"empty_scene\": " << (rsc.tris.empty() ? "true" : "false") << ",\n"
+               << "  \"tris_rendered\": " << rsc.tris.size() << ",\n"
+               << "  \"bvh_nodes\": 0,\n"
+               << "  \"bvh_type\": \"RASTER_SHADOWMAP_SIMD\",\n"
+               << "  \"mode\": \"" << mode << "\",\n"
+               << "  \"preset\": \"raster\",\n"
+               << "  \"lighting\": \"" << lighting << "\",\n"
+               << "  \"shadow_catcher\": false,\n"
+               << "  \"spp\": 1,\n"
+               << "  \"avg_spp\": 1.0,\n"
+               << "  \"width\": " << outW << ",\n"
+               << "  \"height\": " << outH << ",\n"
+               << "  \"render_ms\": " << ms << ",\n"
+               << "  \"frame_coverage_pct\": " << frameCov << ",\n"
+               << "  \"bbox_span_pct\": " << bboxSpanPct << ",\n"
+               << "  \"backface_pixel_pct\": " << backPct << ",\n"
+               << "  \"specular_clip_pct\": 0.0,\n"
+               << "  \"mean_luminance\": " << meanLum << ",\n"
+               << "  \"bbox_min\": [" << rsc.worldMin.x << ", " << rsc.worldMin.y << ", " << rsc.worldMin.z << "],\n"
+               << "  \"bbox_max\": [" << rsc.worldMax.x << ", " << rsc.worldMax.y << ", " << rsc.worldMax.z << "],\n"
+               << "  \"size_world\": [" << sz.x << ", " << sz.y << ", " << sz.z << "]\n"
+               << "}\n";
+        }
+        return 0;
+    }
 
     BVH bvh;
     Vec3 worldMin, worldMax;
@@ -3048,6 +3706,105 @@ static int aether3d_main_impl(int argc, char** argv) {
 #ifdef A3D_SHARED_LIB
 extern "C" int aether3d_run_cli(int argc, char** argv) {
     return aether3d_main_impl(argc, argv);
+}
+
+extern "C" int aether3d_render_memory_raster(
+    int nTris,
+    const float* verts9,
+    const float* norms9,
+    const uint32_t* matIds,
+    const uint32_t* partIds,
+    int nMats,
+    const float* matData8,
+    int tileSz,
+    int modeId,
+    float camAz,
+    float camEl,
+    float focalMm,
+    const char* lightingName,
+    const char* outPath,
+    double* outRenderMs)
+{
+    auto t0 = std::chrono::steady_clock::now();
+    RasterScene rsc;
+    rsc.mats.resize(std::max(1, nMats));
+    for (int i = 0; i < nMats; ++i) {
+        Material& m = rsc.mats[i];
+        m.baseColor = {matData8[i * 8 + 0], matData8[i * 8 + 1], matData8[i * 8 + 2]};
+        m.metallic  = matData8[i * 8 + 3];
+        m.roughness = matData8[i * 8 + 4];
+        m.emissive  = {matData8[i * 8 + 5], matData8[i * 8 + 6], matData8[i * 8 + 7]};
+    }
+    rsc.tris.reserve(static_cast<size_t>(std::max(0, nTris)));
+    rsc.worldMin = Vec3(1e30f, 1e30f, 1e30f);
+    rsc.worldMax = Vec3(-1e30f, -1e30f, -1e30f);
+    for (int i = 0; i < nTris; ++i) {
+        const float* v = verts9 + static_cast<size_t>(i) * 9u;
+        const float* n = norms9 + static_cast<size_t>(i) * 9u;
+        RasterTri rt;
+        rt.v0 = {v[0], v[1], v[2]};
+        rt.v1 = {v[3], v[4], v[5]};
+        rt.v2 = {v[6], v[7], v[8]};
+        Vec3 gn = cross(rt.v1 - rt.v0, rt.v2 - rt.v0);
+        if (lengthSq(gn) < 1e-24f) continue;
+        rt.geoN = normalize(gn);
+        rt.n0 = normalize({n[0], n[1], n[2]});
+        rt.n1 = normalize({n[3], n[4], n[5]});
+        rt.n2 = normalize({n[6], n[7], n[8]});
+        rt.matId = matIds ? matIds[i] : 0u;
+        rt.partId = partIds ? partIds[i] : 0u;
+        rsc.worldMin = vmin(rsc.worldMin, vmin(rt.v0, vmin(rt.v1, rt.v2)));
+        rsc.worldMax = vmax(rsc.worldMax, vmax(rt.v0, vmax(rt.v1, rt.v2)));
+        rsc.tris.push_back(rt);
+    }
+    if (!rsc.tris.empty()) {
+        Vec3 sz = rsc.worldMax - rsc.worldMin;
+        rsc.worldScale = std::max({sz.x, sz.y, sz.z, 1e-6f});
+        Vec3 origin((rsc.worldMin.x + rsc.worldMax.x) * 0.5f, rsc.worldMin.y, (rsc.worldMin.z + rsc.worldMax.z) * 0.5f);
+        float invS = 1.0f / rsc.worldScale;
+        for (auto& t : rsc.tris) {
+            t.v0 = (t.v0 - origin) * invS;
+            t.v1 = (t.v1 - origin) * invS;
+            t.v2 = (t.v2 - origin) * invS;
+        }
+        rsc.normMin = (rsc.worldMin - origin) * invS;
+        rsc.normMax = (rsc.worldMax - origin) * invS;
+    }
+
+    StudioRig rig = StudioRig::build(lightingName ? std::string(lightingName) : std::string("studio_soft"));
+    Vec3 keyDir = !rig.lights.empty() ? normalize(rig.lights[0].center - Vec3(0.0f, 0.32f, 0.0f))
+                                      : normalize(Vec3(0.55f, 0.85f, 0.42f));
+    ShadowMap smap;
+    smap.build(rsc, keyDir, 512);
+
+    int outW = tileSz, outH = tileSz;
+    std::vector<uint8_t> finalBuf;
+    if (modeId == 1) {
+        Camera cam = Camera::autoFrame(rsc.normMin, rsc.normMax, camAz, camEl, focalMm, 0.0f, outW, outH);
+        renderRasterTile(rsc, smap, rig, cam, false, finalBuf, nullptr);
+    } else {
+        outW = tileSz * 4; outH = tileSz;
+        finalBuf.assign(static_cast<size_t>(outW) * outH * 3u, 0);
+        Camera cFront = Camera::autoFrame(rsc.normMin, rsc.normMax, camAz, camEl, focalMm, 0.0f, tileSz, tileSz);
+        Camera cRear  = Camera::autoFrame(rsc.normMin, rsc.normMax, camAz + 180.0f, camEl, focalMm, 0.0f, tileSz, tileSz);
+        Camera cTop   = Camera::autoFrame(rsc.normMin, rsc.normMax, camAz, 72.0f, focalMm, 0.0f, tileSz, tileSz);
+        std::vector<uint8_t> tFront, tRear, tTop, tDiag;
+        renderRasterTile(rsc, smap, rig, cFront, false, tFront, nullptr);
+        renderRasterTile(rsc, smap, rig, cRear,  false, tRear,  nullptr);
+        renderRasterTile(rsc, smap, rig, cTop,   false, tTop,   nullptr);
+        renderRasterTile(rsc, smap, rig, cFront, true,  tDiag,  nullptr);
+        blitTile(finalBuf, outW, 0 * tileSz, 0, tFront, tileSz, tileSz);
+        blitTile(finalBuf, outW, 1 * tileSz, 0, tRear,  tileSz, tileSz);
+        blitTile(finalBuf, outW, 2 * tileSz, 0, tTop,   tileSz, tileSz);
+        blitTile(finalBuf, outW, 3 * tileSz, 0, tDiag,  tileSz, tileSz);
+    }
+
+    std::string op = outPath ? std::string(outPath) : std::string();
+    bool wrote = hasPngExt(op) ? writeFastPNG(op, outW, outH, finalBuf)
+                               : writePPM(op, outW, outH, finalBuf);
+    auto t1 = std::chrono::steady_clock::now();
+    if (outRenderMs) *outRenderMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return wrote ? 0 : 3;
 }
 #else
 int main(int argc, char** argv) {

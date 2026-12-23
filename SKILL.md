@@ -83,3 +83,11 @@ After 3 iterations, report any unresolved trade-off explicitly with the latest `
 - `references/materials-and-realism.md` — Calibrated PBR table & hard-surface realism checklist
 - `references/qa-contract.md` — Spatial Truth JSON v3.0 schema & QA error codes
 - `examples/`: `01_flanged_bracket.blendit.py` .. `05_threaded_fastener.blendit.py`, `06_product_staging.scene.json`, `07_subd_speaker.blender.json`, `08_cloth_drape_table.cloth.json`, `09_cycles_compositor_geodesign.blender.json`
+
+
+## Interactive Browser Studio (v6.1)
+Inspect any `.glb` or `.blendit.py` (static or animated `build(cad, t)`) interactively in the browser with live lighting presets, key/fill/exposure controls, orbit/pan/zoom, clay/normals/wireframe shading, PNG capture, and timeline scrubbing:
+```bash
+python3 scripts/aether3d_build.py view model.glb --out viewer.html
+python3 scripts/aether3d_build.py view sim.blendit.py --frames 36 --duration 6.0 --out sim_viewer.html --serve
+```

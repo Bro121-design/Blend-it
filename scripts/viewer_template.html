@@ -1,0 +1,1065 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Blend It v6.1 — Interactive Browser Studio</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: #0e1116; color: #e6edf3;
+    }
+    #viewport { position: relative; width: 100%; height: 100%; touch-action: none; }
+    #viewport canvas { display: block; width: 100%; height: 100%; }
+    input[type="range"] {
+      -webkit-appearance: none; appearance: none; height: 4px; border-radius: 999px;
+      background: #2b323d; outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none; appearance: none; width: 14px; height: 14px;
+      border-radius: 50%; background: #38bdf8; cursor: pointer; border: 2px solid #0e1116;
+    }
+    .panel-scroll::-webkit-scrollbar { width: 5px; }
+    .panel-scroll::-webkit-scrollbar-thumb { background: #2b323d; border-radius: 999px; }
+  </style>
+</head>
+<body class="flex flex-col h-screen w-screen select-none">
+
+  <!-- Top Toolbar -->
+  <header class="h-12 shrink-0 bg-[#151a22]/95 border-b border-white/10 px-3 flex items-center justify-between gap-2 z-20">
+    <div class="flex items-center gap-2 min-w-0">
+      <div class="w-2.5 h-2.5 rounded-full bg-sky-400 shrink-0"></div>
+      <span class="font-semibold text-sm tracking-tight text-white truncate">Blend It v6.1</span>
+      <div class="flex items-center bg-[#0e1116] rounded-lg p-0.5 border border-white/10 ml-2">
+        <button id="btnSceneSim" class="px-2.5 py-1 text-xs font-medium rounded-md bg-sky-500 text-slate-950 transition">Robot vs Cat</button>
+        <button id="btnSceneTower" class="px-2.5 py-1 text-xs font-medium rounded-md text-slate-300 hover:text-white transition">Eiffel Tower</button>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-1.5">
+      <label class="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 cursor-pointer text-slate-200 transition">
+        Load GLB
+        <input id="fileInput" type="file" accept=".glb" class="hidden" />
+      </label>
+      <button id="btnSavePng" class="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition">Save PNG</button>
+      <button id="btnTogglePanel" class="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-300 transition">Controls</button>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <div class="relative flex-1 flex min-h-0 overflow-hidden">
+
+    <!-- 3D Viewport -->
+    <div id="viewport" class="flex-1 min-w-0">
+      <!-- Top-Left Camera Pill -->
+      <div class="absolute top-3 left-3 z-10 flex flex-wrap items-center gap-1 bg-[#151a22]/85 backdrop-blur-md border border-white/10 rounded-xl p-1">
+        <button data-cam="iso" class="cam-btn px-2 py-1 text-[11px] font-medium rounded-lg bg-white/10 text-white">3/4</button>
+        <button data-cam="front" class="cam-btn px-2 py-1 text-[11px] font-medium rounded-lg text-slate-300 hover:bg-white/10">Front</button>
+        <button data-cam="side" class="cam-btn px-2 py-1 text-[11px] font-medium rounded-lg text-slate-300 hover:bg-white/10">Side</button>
+        <button data-cam="top" class="cam-btn px-2 py-1 text-[11px] font-medium rounded-lg text-slate-300 hover:bg-white/10">Top</button>
+        <div class="w-px h-4 bg-white/10 mx-0.5"></div>
+        <button id="btnZoomIn" class="px-2 py-1 text-xs font-semibold rounded-lg text-slate-200 hover:bg-white/10">+</button>
+        <button id="btnZoomOut" class="px-2 py-1 text-xs font-semibold rounded-lg text-slate-200 hover:bg-white/10">−</button>
+      </div>
+
+      <!-- Status Pill -->
+      <div id="statusBadge" class="absolute top-3 right-3 z-10 bg-[#151a22]/80 backdrop-blur-md border border-white/10 rounded-lg px-2.5 py-1 text-[11px] text-slate-300 font-mono">
+        60 FPS · Ready
+      </div>
+
+      <!-- Toast -->
+      <div id="toast" class="pointer-events-none opacity-0 transition-opacity duration-200 absolute top-14 left-1/2 -translate-x-1/2 z-30 bg-slate-900/95 border border-sky-400/30 text-sky-200 text-xs px-3 py-1.5 rounded-lg shadow-lg"></div>
+
+      <!-- Simulation Timeline Bar -->
+      <div id="timelineBar" class="absolute bottom-3 left-3 right-3 z-10 bg-[#151a22]/90 backdrop-blur-md border border-white/10 rounded-xl px-3 py-2 flex flex-wrap items-center gap-3">
+        <button id="btnPlayPause" class="w-8 h-8 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center justify-center shrink-0 transition">❚❚</button>
+        <button id="btnResetSim" class="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-slate-200 transition">Reset</button>
+        <div class="flex-1 min-w-[140px] flex items-center gap-2">
+          <input id="simScrub" type="range" min="0" max="12" step="0.02" value="0" class="w-full" />
+          <span id="simTimeLabel" class="text-[11px] font-mono text-slate-300 w-16 text-right shrink-0">0.0 s</span>
+        </div>
+        <div class="flex items-center gap-1">
+          <button data-speed="0.5" class="spd-btn px-2 py-1 text-[11px] rounded-md bg-white/5 text-slate-300 hover:bg-white/10">0.5×</button>
+          <button data-speed="1" class="spd-btn px-2 py-1 text-[11px] rounded-md bg-sky-500/25 text-sky-300 border border-sky-400/30">1×</button>
+          <button data-speed="2" class="spd-btn px-2 py-1 text-[11px] rounded-md bg-white/5 text-slate-300 hover:bg-white/10">2×</button>
+        </div>
+        <select id="followSelect" class="bg-[#0e1116] border border-white/10 rounded-lg px-2 py-1 text-xs text-slate-200 outline-none">
+          <option value="free">Free Cam</option>
+          <option value="cat">Follow Cat</option>
+          <option value="robot">Follow Robot</option>
+        </select>
+      </div>
+    </div>
+
+    <!-- Right Control Sidebar -->
+    <aside id="controlPanel" class="w-72 max-w-[82vw] shrink-0 bg-[#151a22] border-l border-white/10 p-3.5 overflow-y-auto panel-scroll space-y-4 z-20 transition-all">
+
+      <!-- Lighting Presets -->
+      <section class="space-y-2">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Lighting</div>
+        <div class="grid grid-cols-2 gap-1.5">
+          <button data-light="studio_soft" class="light-btn px-2 py-1.5 text-xs rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-200 font-medium">Studio Soft</button>
+          <button data-light="studio_dark" class="light-btn px-2 py-1.5 text-xs rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10">Studio Dark</button>
+          <button data-light="daylight" class="light-btn px-2 py-1.5 text-xs rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10">Daylight</button>
+          <button data-light="sunset" class="light-btn px-2 py-1.5 text-xs rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10">Sunset</button>
+        </div>
+      </section>
+
+      <!-- Light Sliders -->
+      <section class="space-y-3">
+        <div class="space-y-1">
+          <div class="flex justify-between text-xs"><span class="text-slate-300">Key Intensity</span><span id="valKeyInt" class="font-mono text-slate-400">2.4</span></div>
+          <input id="slKeyInt" type="range" min="0" max="5" step="0.1" value="2.4" class="w-full" />
+        </div>
+        <div class="space-y-1">
+          <div class="flex justify-between text-xs"><span class="text-slate-300">Key Angle</span><span id="valKeyAz" class="font-mono text-slate-400">38°</span></div>
+          <input id="slKeyAz" type="range" min="0" max="360" step="1" value="38" class="w-full" />
+        </div>
+        <div class="space-y-1">
+          <div class="flex justify-between text-xs"><span class="text-slate-300">Key Elevation</span><span id="valKeyEl" class="font-mono text-slate-400">52°</span></div>
+          <input id="slKeyEl" type="range" min="10" max="85" step="1" value="52" class="w-full" />
+        </div>
+        <div class="space-y-1">
+          <div class="flex justify-between text-xs"><span class="text-slate-300">Fill Light</span><span id="valFillInt" class="font-mono text-slate-400">0.9</span></div>
+          <input id="slFillInt" type="range" min="0" max="3" step="0.1" value="0.9" class="w-full" />
+        </div>
+        <div class="space-y-1">
+          <div class="flex justify-between text-xs"><span class="text-slate-300">Exposure</span><span id="valExp" class="font-mono text-slate-400">1.05</span></div>
+          <input id="slExp" type="range" min="0.4" max="2.0" step="0.05" value="1.05" class="w-full" />
+        </div>
+        <div class="flex items-center justify-between text-xs">
+          <span class="text-slate-300">Key Color</span>
+          <input id="colKey" type="color" value="#fff5e6" class="w-8 h-6 rounded bg-transparent border border-white/20 cursor-pointer" />
+        </div>
+      </section>
+
+      <!-- Camera & Lens -->
+      <section class="space-y-2.5 pt-2 border-t border-white/10">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Camera</div>
+        <div class="space-y-1">
+          <div class="flex justify-between text-xs"><span class="text-slate-300">FOV</span><span id="valFov" class="font-mono text-slate-400">42°</span></div>
+          <input id="slFov" type="range" min="20" max="75" step="1" value="42" class="w-full" />
+        </div>
+        <label class="flex items-center justify-between text-xs cursor-pointer">
+          <span class="text-slate-300">Turntable</span>
+          <input id="chkTurntable" type="checkbox" class="accent-sky-400 w-4 h-4" />
+        </label>
+      </section>
+
+      <!-- Display / Shading -->
+      <section class="space-y-2.5 pt-2 border-t border-white/10">
+        <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Display</div>
+        <div class="grid grid-cols-2 gap-1.5">
+          <button data-shade="pbr" class="shade-btn px-2 py-1.5 text-xs rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-200 font-medium">PBR</button>
+          <button data-shade="clay" class="shade-btn px-2 py-1.5 text-xs rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10">Clay</button>
+          <button data-shade="normal" class="shade-btn px-2 py-1.5 text-xs rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10">Normals</button>
+          <button data-shade="wire" class="shade-btn px-2 py-1.5 text-xs rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10">Wireframe</button>
+        </div>
+        <label class="flex items-center justify-between text-xs cursor-pointer">
+          <span class="text-slate-300">Shadows</span>
+          <input id="chkShadows" type="checkbox" checked class="accent-sky-400 w-4 h-4" />
+        </label>
+        <label class="flex items-center justify-between text-xs cursor-pointer">
+          <span class="text-slate-300">Floor</span>
+          <input id="chkFloor" type="checkbox" checked class="accent-sky-400 w-4 h-4" />
+        </label>
+        <label class="flex items-center justify-between text-xs cursor-pointer">
+          <span class="text-slate-300">Grid</span>
+          <input id="chkGrid" type="checkbox" checked class="accent-sky-400 w-4 h-4" />
+        </label>
+      </section>
+
+    </aside>
+  </div>
+
+  <script>window.__BLENDIT_INIT__ = /*__BLENDIT_INIT_JSON__*/null;</script>
+  <script>
+    (function () {
+      const container = document.getElementById('viewport');
+      const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.05;
+      renderer.outputEncoding = THREE.sRGBEncoding;
+      container.appendChild(renderer.domElement);
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0xcfd5dd);
+
+      const camera = new THREE.PerspectiveCamera(42, 1, 0.05, 150);
+
+      // Orbit state (custom zero-dependency smooth orbit/pan/zoom)
+      const camState = {
+        target: new THREE.Vector3(0, 1.0, 0),
+        radius: 9.5,
+        theta: 0.72,
+        phi: 1.12,
+        minRadius: 0.8,
+        maxRadius: 45,
+        dragging: false,
+        panning: false,
+        lastX: 0,
+        lastY: 0,
+        pinchDist: 0,
+      };
+
+      function updateCamera() {
+        camState.phi = Math.max(0.08, Math.min(Math.PI * 0.495, camState.phi));
+        camState.radius = Math.max(camState.minRadius, Math.min(camState.maxRadius, camState.radius));
+        const sinP = Math.sin(camState.phi);
+        camera.position.set(
+          camState.target.x + camState.radius * sinP * Math.sin(camState.theta),
+          camState.target.y + camState.radius * Math.cos(camState.phi),
+          camState.target.z + camState.radius * sinP * Math.cos(camState.theta)
+        );
+        camera.lookAt(camState.target);
+      }
+
+      // Pointer & Wheel Controls
+      const dom = renderer.domElement;
+      dom.addEventListener('contextmenu', (e) => e.preventDefault());
+      dom.addEventListener('pointerdown', (e) => {
+        dom.setPointerCapture(e.pointerId);
+        camState.dragging = true;
+        camState.panning = (e.button === 2 || e.shiftKey);
+        camState.lastX = e.clientX;
+        camState.lastY = e.clientY;
+      });
+      dom.addEventListener('pointermove', (e) => {
+        if (!camState.dragging) return;
+        const dx = e.clientX - camState.lastX;
+        const dy = e.clientY - camState.lastY;
+        camState.lastX = e.clientX;
+        camState.lastY = e.clientY;
+        if (camState.panning) {
+          const panScale = camState.radius * 0.0014;
+          const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+          const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+          camState.target.addScaledVector(right, -dx * panScale);
+          camState.target.addScaledVector(up, dy * panScale);
+        } else {
+          camState.theta -= dx * 0.0065;
+          camState.phi -= dy * 0.0065;
+        }
+        updateCamera();
+      });
+      const endDrag = () => { camState.dragging = false; camState.panning = false; };
+      dom.addEventListener('pointerup', endDrag);
+      dom.addEventListener('pointercancel', endDrag);
+      dom.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        camState.radius *= Math.exp(e.deltaY * 0.0012);
+        updateCamera();
+      }, { passive: false });
+
+      // Studio Environment
+      const floorGeo = new THREE.CircleGeometry(28, 64);
+      const floorMat = new THREE.MeshStandardMaterial({ color: 0xd6dbe2, roughness: 0.88, metalness: 0.0 });
+      const floor = new THREE.Mesh(floorGeo, floorMat);
+      floor.rotation.x = -Math.PI / 2;
+      floor.receiveShadow = true;
+      scene.add(floor);
+
+      const grid = new THREE.GridHelper(24, 24, 0x7c8798, 0x9aa4b2);
+      grid.position.y = 0.004;
+      grid.material.opacity = 0.32;
+      grid.material.transparent = true;
+      scene.add(grid);
+
+      // Lights
+      const hemiLight = new THREE.HemisphereLight(0xf6f9ff, 0x5c6472, 0.9);
+      scene.add(hemiLight);
+
+      const keyLight = new THREE.DirectionalLight(0xfff5e6, 2.4);
+      keyLight.castShadow = true;
+      keyLight.shadow.mapSize.set(2048, 2048);
+      keyLight.shadow.camera.near = 0.5;
+      keyLight.shadow.camera.far = 36;
+      keyLight.shadow.camera.left = -9;
+      keyLight.shadow.camera.right = 9;
+      keyLight.shadow.camera.top = 9;
+      keyLight.shadow.camera.bottom = -9;
+      keyLight.shadow.bias = -0.0004;
+      scene.add(keyLight);
+
+      const rimLight = new THREE.DirectionalLight(0xdbeafe, 0.75);
+      rimLight.position.set(-7, 6, -8);
+      scene.add(rimLight);
+
+      let keyAz = 38, keyEl = 52;
+      function updateKeyPos() {
+        const az = keyAz * Math.PI / 180;
+        const el = keyEl * Math.PI / 180;
+        const d = 14;
+        keyLight.position.set(d * Math.cos(el) * Math.sin(az), d * Math.sin(el), d * Math.cos(el) * Math.cos(az));
+      }
+      updateKeyPos();
+
+      // Lighting Presets
+      const LIGHT_PRESETS = {
+        studio_soft: { bg: 0xcfd5dd, floor: 0xd6dbe2, keyInt: 2.4, keyCol: '#fff5e6', fillInt: 0.9, rimInt: 0.75, az: 38, el: 52, exp: 1.05 },
+        studio_dark: { bg: 0x11151d, floor: 0x1a202c, keyInt: 3.1, keyCol: '#f0f7ff', fillInt: 0.45, rimInt: 1.4, az: 48, el: 44, exp: 1.15 },
+        daylight:    { bg: 0xbcd7f2, floor: 0xdde3ea, keyInt: 3.0, keyCol: '#fffaf0', fillInt: 1.15, rimInt: 0.5, az: 62, el: 64, exp: 1.05 },
+        sunset:      { bg: 0x261d2e, floor: 0x322938, keyInt: 3.3, keyCol: '#ff9e5e', fillInt: 0.55, rimInt: 1.2, az: 112, el: 19, exp: 1.12 },
+      };
+
+      // Root Scene Container & Shading Override Tracking
+      const contentRoot = new THREE.Group();
+      scene.add(contentRoot);
+      const originalMats = new Map();
+      const clayMat = new THREE.MeshStandardMaterial({ color: 0xcbd2db, roughness: 0.65, metalness: 0.05 });
+      const normMat = new THREE.MeshNormalMaterial();
+      let currentShade = 'pbr';
+
+      function registerMeshes(obj) {
+        obj.traverse((child) => {
+          if (child.isMesh) {
+            child.castShadow = true;
+            child.receiveShadow = true;
+            if (!originalMats.has(child)) originalMats.set(child, child.material);
+          }
+        });
+        applyShading(currentShade);
+      }
+
+      function applyShading(mode) {
+        currentShade = mode;
+        contentRoot.traverse((child) => {
+          if (!child.isMesh) return;
+          const orig = originalMats.get(child) || child.material;
+          if (mode === 'pbr') {
+            child.material = orig;
+            if (orig) orig.wireframe = false;
+          } else if (mode === 'clay') {
+            child.material = clayMat;
+          } else if (mode === 'normal') {
+            child.material = normMat;
+          } else if (mode === 'wire') {
+            child.material = orig;
+            if (orig) orig.wireframe = true;
+          }
+        });
+        document.querySelectorAll('.shade-btn').forEach((b) => {
+          const on = b.dataset.shade === mode;
+          b.className = on
+            ? 'shade-btn px-2 py-1.5 text-xs rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-200 font-medium'
+            : 'shade-btn px-2 py-1.5 text-xs rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10';
+        });
+      }
+
+      function clearContent() {
+        const disposedMats = new Set([clayMat, normMat]);
+        contentRoot.traverse((child) => {
+          if (child.isMesh) {
+            if (child.geometry) child.geometry.dispose();
+            const mats = [child.material, originalMats.get(child)];
+            mats.forEach((m) => {
+              if (!m) return;
+              const arr = Array.isArray(m) ? m : [m];
+              arr.forEach((mat) => {
+                if (mat && !disposedMats.has(mat)) {
+                  disposedMats.add(mat);
+                  if (typeof mat.dispose === 'function') mat.dispose();
+                }
+              });
+            });
+          }
+        });
+        while (contentRoot.children.length) contentRoot.remove(contentRoot.children[0]);
+        originalMats.clear();
+        customFrames = null;
+        customFrameIndex = -1;
+      }
+
+      function showToast(msg) {
+        const t = document.getElementById('toast');
+        t.textContent = msg;
+        t.style.opacity = '1';
+        clearTimeout(showToast._tid);
+        showToast._tid = setTimeout(() => { t.style.opacity = '0'; }, 2200);
+      }
+
+      // =====================================================================
+      // SCENE 1: ROBOT CHASING A CAT (LIVE 3D SIMULATION)
+      // =====================================================================
+      let customFrames = null;
+      let customFrameIndex = -1;
+      let simState = {
+        active: true,
+        playing: true,
+        t: 0,
+        duration: 12.0,
+        speed: 1.0,
+        follow: 'free',
+        cat: null,
+        robot: null,
+        catParts: null,
+        robotParts: null,
+      };
+
+      function buildRobotCatScene() {
+        clearContent();
+        const group = new THREE.Group();
+
+        // Stylized Courtyard Obstacles & Track Markers
+        const propMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.72, metalness: 0.15 });
+        const accentMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45, metalness: 0.2 });
+        const jumpBoxes = [
+          { x: 0, z: -2.6, w: 1.5, h: 0.55, d: 0.6 },
+          { x: 3.1, z: 0.2, w: 0.65, h: 0.5, d: 1.4 },
+          { x: -3.1, z: -0.2, w: 0.65, h: 0.5, d: 1.4 },
+        ];
+        jumpBoxes.forEach((b) => {
+          const m = new THREE.Mesh(new THREE.BoxGeometry(b.w, b.h, b.d), propMat);
+          m.position.set(b.x, b.h * 0.5, b.z);
+          group.add(m);
+          const cap = new THREE.Mesh(new THREE.BoxGeometry(b.w + 0.04, 0.06, b.d + 0.04), accentMat);
+          cap.position.set(b.x, b.h + 0.03, b.z);
+          group.add(cap);
+        });
+
+        // Central Courtyard Pillar
+        const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.55, 1.8, 20), propMat);
+        pillar.position.set(0, 0.9, 0);
+        group.add(pillar);
+        const beacon = new THREE.Mesh(
+          new THREE.SphereGeometry(0.24, 16, 16),
+          new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.9, roughness: 0.2 })
+        );
+        beacon.position.set(0, 1.98, 0);
+        group.add(beacon);
+
+        // --- CAT ---
+        const cat = new THREE.Group();
+        const catFur = new THREE.MeshStandardMaterial({ color: 0xea8c38, roughness: 0.65, metalness: 0.05 });
+        const catBelly = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.72, metalness: 0.0 });
+        const catDark = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.1 });
+
+        const cBody = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.34, 0.84), catFur);
+        cBody.position.set(0, 0.44, 0);
+        cat.add(cBody);
+
+        const cHead = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.32, 0.34), catFur);
+        cHead.position.set(0, 0.64, 0.46);
+        cat.add(cHead);
+
+        const cSnout = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.1), catBelly);
+        cSnout.position.set(0, 0.58, 0.64);
+        cat.add(cSnout);
+
+        for (const sx of [-1, 1]) {
+          const ear = new THREE.Mesh(new THREE.ConeGeometry(0.08, 0.18, 4), catFur);
+          ear.position.set(sx * 0.12, 0.86, 0.46);
+          ear.rotation.y = Math.PI * 0.25;
+          cat.add(ear);
+          const eye = new THREE.Mesh(new THREE.SphereGeometry(0.036, 10, 10), catDark);
+          eye.position.set(sx * 0.09, 0.67, 0.62);
+          cat.add(eye);
+        }
+
+        const cTailPivot = new THREE.Group();
+        cTailPivot.position.set(0, 0.54, -0.4);
+        const cTail = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.055, 0.62, 10), catFur);
+        cTail.position.set(0, 0.24, -0.16);
+        cTail.rotation.x = -0.65;
+        cTailPivot.add(cTail);
+        cat.add(cTailPivot);
+
+        const catLegs = [];
+        const legCoords = [[-0.14, 0.30], [0.14, 0.30], [-0.14, -0.30], [0.14, -0.30]];
+        legCoords.forEach(([lx, lz]) => {
+          const piv = new THREE.Group();
+          piv.position.set(lx, 0.32, lz);
+          const leg = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.34, 0.11), catFur);
+          leg.position.set(0, -0.15, 0);
+          piv.add(leg);
+          cat.add(piv);
+          catLegs.push(piv);
+        });
+        group.add(cat);
+
+        // --- ROBOT ---
+        const robot = new THREE.Group();
+        const robMetal = new THREE.MeshStandardMaterial({ color: 0xdbe2ec, roughness: 0.28, metalness: 0.82 });
+        const robJoint = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.65 });
+        const robVisor = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0ea5e9, emissiveIntensity: 1.4, roughness: 0.12, metalness: 0.2 });
+        const robAccent = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.35, metalness: 0.4 });
+
+        const rTorso = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.82, 0.48), robMetal);
+        rTorso.position.set(0, 1.15, 0);
+        robot.add(rTorso);
+
+        const rChest = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.22, 0.08), robVisor);
+        rChest.position.set(0, 1.24, 0.25);
+        robot.add(rChest);
+
+        const rHeadGroup = new THREE.Group();
+        rHeadGroup.position.set(0, 1.66, 0);
+        const rHead = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.42, 0.44), robMetal);
+        rHead.position.set(0, 0.16, 0);
+        rHeadGroup.add(rHead);
+        const rVisor = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.14, 0.06), robVisor);
+        rVisor.position.set(0, 0.18, 0.22);
+        rHeadGroup.add(rVisor);
+        const rAnt = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.28, 8), robJoint);
+        rAnt.position.set(0, 0.48, 0);
+        rHeadGroup.add(rAnt);
+        const rBulb = new THREE.Mesh(new THREE.SphereGeometry(0.065, 12, 12), robAccent);
+        rBulb.position.set(0, 0.63, 0);
+        rHeadGroup.add(rBulb);
+        robot.add(rHeadGroup);
+
+        const rArms = [];
+        for (const sx of [-1, 1]) {
+          const piv = new THREE.Group();
+          piv.position.set(sx * 0.46, 1.46, 0);
+          const arm = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.64, 0.18), robJoint);
+          arm.position.set(0, -0.26, 0);
+          piv.add(arm);
+          const hand = new THREE.Mesh(new THREE.SphereGeometry(0.11, 12, 12), robMetal);
+          hand.position.set(0, -0.58, 0);
+          piv.add(hand);
+          robot.add(piv);
+          rArms.push(piv);
+        }
+
+        const rLegs = [];
+        for (const sx of [-1, 1]) {
+          const piv = new THREE.Group();
+          piv.position.set(sx * 0.2, 0.74, 0);
+          const leg = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.68, 0.24), robJoint);
+          leg.position.set(0, -0.32, 0);
+          piv.add(leg);
+          const foot = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.12, 0.38), robMetal);
+          foot.position.set(0, -0.68, 0.06);
+          piv.add(foot);
+          robot.add(piv);
+          rLegs.push(piv);
+        }
+        group.add(robot);
+
+        contentRoot.add(group);
+        registerMeshes(group);
+
+        simState.active = true;
+        simState.cat = cat;
+        simState.robot = robot;
+        simState.catParts = { legs: catLegs, tail: cTailPivot };
+        simState.robotParts = { arms: rArms, legs: rLegs, head: rHeadGroup, torso: rTorso };
+        document.getElementById('timelineBar').classList.remove('hidden');
+        updateSimPose(simState.t);
+        setCameraPreset('iso', 10.5, new THREE.Vector3(0, 1.1, 0));
+      }
+
+      function trackPos(t) {
+        const w = (2 * Math.PI / simState.duration) * t;
+        const x = 4.2 * Math.sin(w);
+        const z = 2.7 * Math.sin(2 * w);
+        return new THREE.Vector3(x, 0, z);
+      }
+
+      function updateSimPose(t) {
+        if (!simState.active) return;
+        if (customFrames && customFrames.length) {
+          const frac = ((t % simState.duration) + simState.duration) % simState.duration / simState.duration;
+          const idx = Math.min(customFrames.length - 1, Math.floor(frac * customFrames.length));
+          if (idx !== customFrameIndex) {
+            customFrameIndex = idx;
+            for (let i = 0; i < customFrames.length; i++) customFrames[i].visible = (i === idx);
+          }
+          return;
+        }
+        if (!simState.cat || !simState.robot) return;
+        const pCat = trackPos(t);
+        const pCatNext = trackPos(t + 0.05);
+        const catJump = Math.max(0, Math.sin(t * 2.6)) * (Math.abs(pCat.x) < 1.1 || Math.abs(pCat.x) > 2.6 ? 0.68 : 0.16);
+        simState.cat.position.set(pCat.x, catJump, pCat.z);
+        simState.cat.lookAt(pCatNext.x, catJump, pCatNext.z);
+
+        const strideC = t * 14.0;
+        simState.catParts.legs[0].rotation.x = Math.sin(strideC) * 0.75;
+        simState.catParts.legs[1].rotation.x = Math.sin(strideC + 0.4) * 0.75;
+        simState.catParts.legs[2].rotation.x = -Math.sin(strideC) * 0.75;
+        simState.catParts.legs[3].rotation.x = -Math.sin(strideC + 0.4) * 0.75;
+        simState.catParts.tail.rotation.z = Math.sin(t * 9.0) * 0.45;
+
+        // Robot chases 0.95 s behind along the path
+        const tRob = t - 0.95;
+        const pRob = trackPos(tRob);
+        const pRobNext = trackPos(tRob + 0.05);
+        const bobR = Math.abs(Math.sin(t * 8.5)) * 0.10;
+        simState.robot.position.set(pRob.x, bobR, pRob.z);
+        simState.robot.lookAt(pRobNext.x, bobR, pRobNext.z);
+
+        const strideR = t * 8.5;
+        simState.robotParts.legs[0].rotation.x = Math.sin(strideR) * 0.65;
+        simState.robotParts.legs[1].rotation.x = -Math.sin(strideR) * 0.65;
+        simState.robotParts.arms[0].rotation.x = -Math.sin(strideR) * 0.85 - 0.35;
+        simState.robotParts.arms[1].rotation.x = Math.sin(strideR) * 0.85 - 0.35;
+        simState.robotParts.head.rotation.y = Math.sin(t * 3.2) * 0.25;
+
+        if (simState.follow === 'cat') {
+          camState.target.lerp(new THREE.Vector3(pCat.x, 0.7 + catJump * 0.4, pCat.z), 0.12);
+          updateCamera();
+        } else if (simState.follow === 'robot') {
+          camState.target.lerp(new THREE.Vector3(pRob.x, 1.25, pRob.z), 0.12);
+          updateCamera();
+        }
+      }
+
+      // =====================================================================
+      // SCENE 2: EIFFEL TOWER (PROCEDURAL MATCH OF BLEND IT v6.0)
+      // =====================================================================
+      function buildEiffelScene() {
+        clearContent();
+        simState.active = false;
+        document.getElementById('timelineBar').classList.add('hidden');
+
+        const tower = new THREE.Group();
+        const stoneMat = new THREE.MeshStandardMaterial({ color: 0xc2b8a6, roughness: 0.78, metalness: 0.0 });
+        const ironMat  = new THREE.MeshStandardMaterial({ color: 0x614d3b, roughness: 0.36, metalness: 0.80 });
+        const trimMat  = new THREE.MeshStandardMaterial({ color: 0x423329, roughness: 0.32, metalness: 0.84 });
+        const glowMat  = new THREE.MeshStandardMaterial({ color: 0xffe6a6, emissive: 0xffc761, emissiveIntensity: 1.4, roughness: 0.18 });
+
+        const S = 0.022;
+        function eiffelR(z) { const t = Math.max(0, Math.min(1, z / 276.0)); return 40.0 * Math.exp(-2.35 * t) + 1.8 * (1.0 - t); }
+        function addBox(w, d, h, x, y, z0, mat) {
+          const m = new THREE.Mesh(new THREE.BoxGeometry(w * S, h * S, d * S), mat);
+          m.position.set(x * S, (z0 + h * 0.5) * S, -y * S);
+          tower.add(m);
+        }
+        function addCyl(r, h, segs, x, y, z0, mat) {
+          const m = new THREE.Mesh(new THREE.CylinderGeometry(r * S, r * S, h * S, segs), mat);
+          m.position.set(x * S, (z0 + h * 0.5) * S, -y * S);
+          tower.add(m);
+        }
+        function addStrut(p0, p1, radius, segs, mat) {
+          const a = new THREE.Vector3(p0[0] * S, p0[2] * S, -p0[1] * S);
+          const b = new THREE.Vector3(p1[0] * S, p1[2] * S, -p1[1] * S);
+          const dir = new THREE.Vector3().subVectors(b, a);
+          const len = dir.length();
+          if (len < 1e-6) return;
+          const m = new THREE.Mesh(new THREE.CylinderGeometry(radius * S, radius * S, len, segs), mat);
+          m.position.copy(a).add(b).multiplyScalar(0.5);
+          m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+          tower.add(m);
+        }
+
+        addBox(144, 144, 5, 0, 0, 0, stoneMat);
+        addBox(122, 122, 3, 0, 0, 5, stoneMat);
+        const r0 = eiffelR(8.0);
+        for (const sx of [-1, 1]) for (const sy of [-1, 1]) addBox(20, 20, 10, sx * r0, sy * r0, 8, stoneMat);
+
+        const zLevels = [16, 30, 44, 58, 76, 96, 116, 140, 166, 194, 222, 250, 276];
+        const signs = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+        for (let i = 0; i < zLevels.length - 1; i++) {
+          const za = zLevels[i], zb = zLevels[i + 1], ra = eiffelR(za), rb = eiffelR(zb);
+          const tMid = 0.5 * (za + zb) / 276.0, legRad = 2.6 * (1 - 0.52 * tMid), braceRad = 0.95 * (1 - 0.42 * tMid);
+          const ca = signs.map(([sx, sy]) => [sx * ra, sy * ra, za]);
+          const cb = signs.map(([sx, sy]) => [sx * rb, sy * rb, zb]);
+          for (let k = 0; k < 4; k++) {
+            addStrut(ca[k], cb[k], legRad, 8, ironMat);
+            if (za < 116) {
+              const [sx, sy] = signs[k];
+              const offA = 4.2 * (1 - 0.55 * (za / 116)), offB = 4.2 * (1 - 0.55 * (zb / 116));
+              const paIn = [sx * (ra - offA), sy * (ra - offA), za];
+              const pbIn = [sx * (rb - offB), sy * (rb - offB), zb];
+              addStrut(paIn, pbIn, legRad * 0.65, 6, ironMat);
+              addStrut(ca[k], pbIn, braceRad * 0.8, 6, ironMat);
+              addStrut(paIn, cb[k], braceRad * 0.8, 6, ironMat);
+            }
+          }
+          if (za >= 58) {
+            for (let k = 0; k < 4; k++) {
+              const kn = (k + 1) % 4;
+              addStrut(ca[k], cb[kn], braceRad, 6, ironMat);
+              addStrut(ca[kn], cb[k], braceRad, 6, ironMat);
+              addStrut(cb[k], cb[kn], braceRad * 1.15, 6, ironMat);
+            }
+          }
+        }
+        const archSpan = eiffelR(22) * 0.82, nArch = 12;
+        for (let face = 0; face < 4; face++) {
+          const pts = [];
+          for (let j = 0; j <= nArch; j++) {
+            const ang = Math.PI * j / nArch, u = -archSpan * Math.cos(ang), z = 22 + 28 * Math.sin(ang), rc = eiffelR(z);
+            if (face === 0) pts.push([u, -rc, z]);
+            else if (face === 1) pts.push([rc, u, z]);
+            else if (face === 2) pts.push([-u, rc, z]);
+            else pts.push([-rc, -u, z]);
+          }
+          for (let j = 0; j < nArch; j++) addStrut(pts[j], pts[j + 1], 1.7, 8, trimMat);
+        }
+        function addDeck(w, h, z0, rimW) {
+          const side = (w - rimW) * 0.5;
+          addBox(w, rimW, h, 0, -side, z0, trimMat);
+          addBox(w, rimW, h, 0, side, z0, trimMat);
+          addBox(rimW, w - 2 * rimW, h, -side, 0, z0, trimMat);
+          addBox(rimW, w - 2 * rimW, h, side, 0, z0, trimMat);
+        }
+        const d1w = eiffelR(58) * 2 + 14; addDeck(d1w, 6.5, 56, 9); addDeck(d1w + 3, 2.2, 62.5, 8.5);
+        const d2w = eiffelR(116) * 2 + 11; addDeck(d2w, 5.5, 114, 6); addDeck(d2w + 2.4, 2.0, 119.5, 5.7);
+        addBox(15, 15, 4.5, 0, 0, 274, trimMat);
+        addCyl(5.2, 7, 16, 0, 0, 278.5, trimMat);
+        addCyl(4.6, 4.2, 16, 0, 0, 285.3, glowMat);
+        addCyl(4.0, 4.5, 16, 0, 0, 289.5, trimMat);
+        addCyl(2.2, 6, 12, 0, 0, 294, trimMat);
+        addCyl(1.1, 14, 10, 0, 0, 300, trimMat);
+        addCyl(0.55, 10, 8, 0, 0, 314, trimMat);
+
+        contentRoot.add(tower);
+        registerMeshes(tower);
+        setCameraPreset('iso', 11.5, new THREE.Vector3(0, 3.4, 0));
+      }
+
+      // =====================================================================
+      // BUILT-IN ZERO-DEPENDENCY GLB LOADER (LOAD ANY BLEND IT .GLB FILE)
+      // =====================================================================
+      function loadGLBArrayBuffer(buf, name) {
+        const dv = new DataView(buf);
+        if (dv.getUint32(0, true) !== 0x46546C67) { showToast('Invalid GLB header'); return; }
+        let offset = 12, json = null, bin = null;
+        while (offset < buf.byteLength) {
+          const len = dv.getUint32(offset, true);
+          const type = dv.getUint32(offset + 4, true);
+          const slice = buf.slice(offset + 8, offset + 8 + len);
+          if (type === 0x4E4F534A) json = JSON.parse(new TextDecoder().decode(slice));
+          else if (type === 0x004E4942) bin = slice;
+          offset += 8 + len;
+        }
+        if (!json || !bin) { showToast('Incomplete GLB'); return; }
+
+        const getAccessor = (idx) => {
+          const acc = json.accessors[idx];
+          const bv = json.bufferViews[acc.bufferView];
+          const byteOff = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+          const comps = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[acc.type] || 1;
+          const count = acc.count * comps;
+          if (acc.componentType === 5126) return new Float32Array(bin, byteOff, count);
+          if (acc.componentType === 5125) return new Uint32Array(bin, byteOff, count);
+          if (acc.componentType === 5123) return new Uint16Array(bin, byteOff, count);
+          return new Uint8Array(bin, byteOff, count);
+        };
+
+        clearContent();
+        simState.active = false;
+        document.getElementById('timelineBar').classList.add('hidden');
+        const root = new THREE.Group();
+
+        const mats = (json.materials || []).map((m) => {
+          const pbr = m.pbrMetallicRoughness || {};
+          const bc = pbr.baseColorFactor || [0.75, 0.75, 0.78, 1];
+          const em = m.emissiveFactor || [0, 0, 0];
+          return new THREE.MeshStandardMaterial({
+            color: new THREE.Color(bc[0], bc[1], bc[2]),
+            metalness: pbr.metallicFactor !== undefined ? pbr.metallicFactor : 0.2,
+            roughness: pbr.roughnessFactor !== undefined ? pbr.roughnessFactor : 0.5,
+            emissive: new THREE.Color(em[0], em[1], em[2]),
+          });
+        });
+
+        (json.meshes || []).forEach((meshDef) => {
+          (meshDef.primitives || []).forEach((prim) => {
+            const geom = new THREE.BufferGeometry();
+            const pos = getAccessor(prim.attributes.POSITION);
+            geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+            if (prim.attributes.NORMAL !== undefined) {
+              const nor = getAccessor(prim.attributes.NORMAL);
+              geom.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nor), 3));
+            }
+            if (prim.indices !== undefined) {
+              geom.setIndex(new THREE.BufferAttribute(getAccessor(prim.indices), 1));
+            }
+            if (prim.attributes.NORMAL === undefined) geom.computeVertexNormals();
+            const mat = (prim.material !== undefined && mats[prim.material])
+              ? mats[prim.material]
+              : new THREE.MeshStandardMaterial({ color: 0xb8c2cc, roughness: 0.45, metalness: 0.3 });
+            root.add(new THREE.Mesh(geom, mat));
+          });
+        });
+
+        // Auto-normalize & place on floor
+        const box = new THREE.Box3().setFromObject(root);
+        const size = new THREE.Vector3(); box.getSize(size);
+        const center = new THREE.Vector3(); box.getCenter(center);
+        const maxDim = Math.max(size.x, size.y, size.z, 1e-4);
+        const scale = 5.0 / maxDim;
+        root.scale.setScalar(scale);
+        root.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+
+        contentRoot.add(root);
+        registerMeshes(root);
+        setCameraPreset('iso', 8.5, new THREE.Vector3(0, size.y * scale * 0.5, 0));
+        showToast('Loaded ' + name);
+        return root;
+      }
+
+      // Camera Presets
+      function setCameraPreset(mode, radiusOverride, targetOverride) {
+        if (targetOverride) camState.target.copy(targetOverride);
+        if (radiusOverride) camState.radius = radiusOverride;
+        if (mode === 'iso')   { camState.theta = 0.68; camState.phi = 1.12; }
+        if (mode === 'front') { camState.theta = 0.0;  camState.phi = 1.38; }
+        if (mode === 'side')  { camState.theta = Math.PI * 0.5; camState.phi = 1.38; }
+        if (mode === 'top')   { camState.theta = 0.0;  camState.phi = 0.12; }
+        updateCamera();
+        document.querySelectorAll('.cam-btn').forEach((b) => {
+          b.className = b.dataset.cam === mode
+            ? 'cam-btn px-2 py-1 text-[11px] font-medium rounded-lg bg-white/15 text-white'
+            : 'cam-btn px-2 py-1 text-[11px] font-medium rounded-lg text-slate-300 hover:bg-white/10';
+        });
+      }
+
+      // Wire UI Controls
+      function applyLightPreset(name) {
+        const p = LIGHT_PRESETS[name];
+        if (!p) return;
+        scene.background = new THREE.Color(p.bg);
+        floorMat.color.setHex(p.floor);
+        keyLight.intensity = p.keyInt;
+        keyLight.color.set(p.keyCol);
+        hemiLight.intensity = p.fillInt;
+        rimLight.intensity = p.rimInt;
+        keyAz = p.az; keyEl = p.el;
+        renderer.toneMappingExposure = p.exp;
+        updateKeyPos();
+
+        document.getElementById('slKeyInt').value = p.keyInt;
+        document.getElementById('valKeyInt').textContent = p.keyInt.toFixed(1);
+        document.getElementById('slKeyAz').value = p.az;
+        document.getElementById('valKeyAz').textContent = p.az + '°';
+        document.getElementById('slKeyEl').value = p.el;
+        document.getElementById('valKeyEl').textContent = p.el + '°';
+        document.getElementById('slFillInt').value = p.fillInt;
+        document.getElementById('valFillInt').textContent = p.fillInt.toFixed(1);
+        document.getElementById('slExp').value = p.exp;
+        document.getElementById('valExp').textContent = p.exp.toFixed(2);
+        document.getElementById('colKey').value = p.keyCol;
+
+        document.querySelectorAll('.light-btn').forEach((b) => {
+          const on = b.dataset.light === name;
+          b.className = on
+            ? 'light-btn px-2 py-1.5 text-xs rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-200 font-medium'
+            : 'light-btn px-2 py-1.5 text-xs rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:bg-white/10';
+        });
+      }
+
+      document.querySelectorAll('.light-btn').forEach((b) => b.addEventListener('click', () => applyLightPreset(b.dataset.light)));
+      document.querySelectorAll('.shade-btn').forEach((b) => b.addEventListener('click', () => applyShading(b.dataset.shade)));
+      document.querySelectorAll('.cam-btn').forEach((b) => b.addEventListener('click', () => setCameraPreset(b.dataset.cam)));
+
+      document.getElementById('btnZoomIn').addEventListener('click', () => { camState.radius *= 0.84; updateCamera(); });
+      document.getElementById('btnZoomOut').addEventListener('click', () => { camState.radius *= 1.18; updateCamera(); });
+
+      document.getElementById('slKeyInt').addEventListener('input', (e) => {
+        keyLight.intensity = parseFloat(e.target.value);
+        document.getElementById('valKeyInt').textContent = keyLight.intensity.toFixed(1);
+      });
+      document.getElementById('slKeyAz').addEventListener('input', (e) => {
+        keyAz = parseFloat(e.target.value);
+        document.getElementById('valKeyAz').textContent = Math.round(keyAz) + '°';
+        updateKeyPos();
+      });
+      document.getElementById('slKeyEl').addEventListener('input', (e) => {
+        keyEl = parseFloat(e.target.value);
+        document.getElementById('valKeyEl').textContent = Math.round(keyEl) + '°';
+        updateKeyPos();
+      });
+      document.getElementById('slFillInt').addEventListener('input', (e) => {
+        hemiLight.intensity = parseFloat(e.target.value);
+        document.getElementById('valFillInt').textContent = hemiLight.intensity.toFixed(1);
+      });
+      document.getElementById('slExp').addEventListener('input', (e) => {
+        renderer.toneMappingExposure = parseFloat(e.target.value);
+        document.getElementById('valExp').textContent = renderer.toneMappingExposure.toFixed(2);
+      });
+      document.getElementById('colKey').addEventListener('input', (e) => { keyLight.color.set(e.target.value); });
+      document.getElementById('slFov').addEventListener('input', (e) => {
+        camera.fov = parseFloat(e.target.value);
+        camera.updateProjectionMatrix();
+        document.getElementById('valFov').textContent = Math.round(camera.fov) + '°';
+      });
+
+      document.getElementById('chkShadows').addEventListener('change', (e) => {
+        renderer.shadowMap.enabled = e.target.checked;
+        keyLight.castShadow = e.target.checked;
+      });
+      document.getElementById('chkFloor').addEventListener('change', (e) => { floor.visible = e.target.checked; });
+      document.getElementById('chkGrid').addEventListener('change', (e) => { grid.visible = e.target.checked; });
+
+      // Scene Switcher
+      const btnSim = document.getElementById('btnSceneSim');
+      const btnTower = document.getElementById('btnSceneTower');
+      btnSim.addEventListener('click', () => {
+        btnSim.className = 'px-2.5 py-1 text-xs font-medium rounded-md bg-sky-500 text-slate-950 transition';
+        btnTower.className = 'px-2.5 py-1 text-xs font-medium rounded-md text-slate-300 hover:text-white transition';
+        buildRobotCatScene();
+      });
+      btnTower.addEventListener('click', () => {
+        btnTower.className = 'px-2.5 py-1 text-xs font-medium rounded-md bg-sky-500 text-slate-950 transition';
+        btnSim.className = 'px-2.5 py-1 text-xs font-medium rounded-md text-slate-300 hover:text-white transition';
+        buildEiffelScene();
+      });
+
+      // Timeline Controls
+      const btnPlay = document.getElementById('btnPlayPause');
+      const simScrub = document.getElementById('simScrub');
+      const simLabel = document.getElementById('simTimeLabel');
+      btnPlay.addEventListener('click', () => {
+        simState.playing = !simState.playing;
+        btnPlay.textContent = simState.playing ? '❚❚' : '▶';
+      });
+      document.getElementById('btnResetSim').addEventListener('click', () => {
+        simState.t = 0;
+        simScrub.value = 0;
+        simLabel.textContent = '0.0 s';
+        updateSimPose(0);
+      });
+      simScrub.addEventListener('input', (e) => {
+        simState.t = parseFloat(e.target.value);
+        simLabel.textContent = simState.t.toFixed(1) + ' s';
+        updateSimPose(simState.t);
+      });
+      document.querySelectorAll('.spd-btn').forEach((b) => {
+        b.addEventListener('click', () => {
+          simState.speed = parseFloat(b.dataset.speed);
+          document.querySelectorAll('.spd-btn').forEach((x) => {
+            x.className = x === b
+              ? 'spd-btn px-2 py-1 text-[11px] rounded-md bg-sky-500/25 text-sky-300 border border-sky-400/30'
+              : 'spd-btn px-2 py-1 text-[11px] rounded-md bg-white/5 text-slate-300 hover:bg-white/10';
+          });
+        });
+      });
+      document.getElementById('followSelect').addEventListener('change', (e) => {
+        simState.follow = e.target.value;
+        if (simState.follow === 'free') { camState.target.set(0, 1.1, 0); updateCamera(); }
+      });
+
+      // Panel Toggle & GLB Import & PNG Export
+      document.getElementById('btnTogglePanel').addEventListener('click', () => {
+        document.getElementById('controlPanel').classList.toggle('hidden');
+        onResize();
+      });
+      document.getElementById('fileInput').addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => loadGLBArrayBuffer(reader.result, file.name);
+        reader.readAsArrayBuffer(file);
+        e.target.value = '';
+      });
+      document.getElementById('btnSavePng').addEventListener('click', () => {
+        renderer.render(scene, camera);
+        const a = document.createElement('a');
+        a.download = 'blendit_v61_view.png';
+        a.href = renderer.domElement.toDataURL('image/png');
+        a.click();
+        showToast('Saved PNG');
+      });
+
+      // Resize
+      function onResize() {
+        const w = Math.max(1, container.clientWidth);
+        const h = Math.max(1, container.clientHeight);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+      }
+      window.addEventListener('resize', onResize);
+
+      // Render Loop
+      let lastTime = performance.now(), frames = 0, fpsAcc = 0;
+      const statusBadge = document.getElementById('statusBadge');
+      const chkTurntable = document.getElementById('chkTurntable');
+
+      function animate(now) {
+        requestAnimationFrame(animate);
+        const dt = Math.min(0.05, (now - lastTime) * 0.001);
+        lastTime = now;
+
+        if (simState.active && simState.playing) {
+          simState.t = (simState.t + dt * simState.speed) % simState.duration;
+          simScrub.value = simState.t.toFixed(2);
+          simLabel.textContent = simState.t.toFixed(1) + ' s';
+          updateSimPose(simState.t);
+        }
+        if (chkTurntable.checked && !camState.dragging) {
+          camState.theta += dt * 0.45;
+          updateCamera();
+        }
+
+        renderer.render(scene, camera);
+
+        frames++;
+        fpsAcc += dt;
+        if (fpsAcc >= 0.5) {
+          const fps = Math.round(frames / fpsAcc);
+          const tris = renderer.info.render.triangles;
+          statusBadge.textContent = fps + ' FPS · ' + tris.toLocaleString() + ' tris';
+          frames = 0;
+          fpsAcc = 0;
+        }
+      }
+
+      // Embedded Blend It v6.1 payload bootstrap
+      function b64ToArrayBuffer(b64) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes.buffer;
+      }
+
+      function loadEmbeddedPayload(payload) {
+        if (!payload) return false;
+        if (payload.lighting) applyLightPreset(payload.lighting);
+        if (payload.frames_b64 && payload.frames_b64.length > 1) {
+          clearContent();
+          const built = [];
+          let refCenterY = 1.5;
+          for (let i = 0; i < payload.frames_b64.length; i++) {
+            const g = loadGLBArrayBuffer(b64ToArrayBuffer(payload.frames_b64[i]), (payload.title || 'frame') + '_' + i);
+            if (!g) continue;
+            contentRoot.remove(g);
+            g.visible = (i === 0);
+            built.push(g);
+          }
+          clearContent();
+          built.forEach((g) => { contentRoot.add(g); registerMeshes(g); });
+          customFrames = built;
+          customFrameIndex = 0;
+          simState.active = true;
+          simState.playing = true;
+          simState.t = 0;
+          simState.duration = payload.duration || (built.length / (payload.fps || 12));
+          simScrub.max = simState.duration.toFixed(2);
+          simScrub.value = '0';
+          document.getElementById('timelineBar').classList.remove('hidden');
+          setCameraPreset('iso', 8.5, new THREE.Vector3(0, refCenterY, 0));
+          showToast('Loaded ' + (payload.title || 'Simulation') + ' (' + built.length + ' frames)');
+          return true;
+        }
+        if (payload.glb_b64) {
+          loadGLBArrayBuffer(b64ToArrayBuffer(payload.glb_b64), payload.title || 'model.glb');
+          return true;
+        }
+        return false;
+      }
+
+      // Init
+      onResize();
+      applyLightPreset('studio_soft');
+      if (!loadEmbeddedPayload(window.__BLENDIT_INIT__)) {
+        buildRobotCatScene();
+      }
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>

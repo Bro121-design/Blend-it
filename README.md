@@ -82,3 +82,11 @@ Tier 1 uses `manifold3d` exact mesh CSG and exports `.glb`, `.stl`, `.3mf`, and 
 ## License
 
 MIT License — © 2026 Mohit Chauhan
+
+
+## Interactive Browser Studio (v6.1)
+Inspect any `.glb` or `.blendit.py` (static or animated `build(cad, t)`) interactively in the browser with live lighting presets, key/fill/exposure controls, orbit/pan/zoom, clay/normals/wireframe shading, PNG capture, and timeline scrubbing:
+```bash
+python3 scripts/aether3d_build.py view model.glb --out viewer.html
+python3 scripts/aether3d_build.py view sim.blendit.py --frames 36 --duration 6.0 --out sim_viewer.html --serve
+```

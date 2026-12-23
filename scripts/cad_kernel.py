@@ -371,7 +371,24 @@ class Solid:
         return int(self._m.genus())
 
     def min_gap(self, other: "Solid", search_length: float = 10000.0) -> float:
-        return float(self._m.min_gap(other._m, float(search_length)))
+        sl = float(search_length)
+        if sl <= 2.0:
+            return float(self._m.min_gap(other._m, sl))
+        # Exact progressive search-radius tightening: Manifold3D prunes BVH pairs beyond search_length
+        b1 = self._m.bounding_box()
+        b2 = other._m.bounding_box()
+        dx = max(0.0, max(b1[0] - b2[3], b2[0] - b1[3]))
+        dy = max(0.0, max(b1[1] - b2[4], b2[1] - b1[4]))
+        dz = max(0.0, max(b1[2] - b2[5], b2[2] - b1[5]))
+        d_aabb = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if d_aabb >= sl:
+            return sl
+        r = min(sl, max(d_aabb + 1.5, 1.5))
+        while True:
+            g = float(self._m.min_gap(other._m, r))
+            if g < r - 1e-5 or r >= sl:
+                return min(g, sl)
+            r = min(sl, r * 4.0)
 
     def trim_by_plane(self, normal: Sequence[float], origin_offset: float) -> "Solid":
         nx, ny, nz = _ensure_vec3(normal, 0.0)
@@ -982,7 +999,7 @@ class BlendItCAD:
             except ModuleNotFoundError as exc:
                 if fmt == "3mf":
                     raise RuntimeError(
-                        f"3MF export requires optional package '{exc.name}' (`pip install networkx lxml`), "
+                        f"3MF export requires optional package ({exc.name or exc}) (`pip install networkx lxml`), "
                         "or omit `3mf` from --formats."
                     ) from exc
                 raise

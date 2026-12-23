@@ -1729,7 +1729,7 @@ def run_doctor():
 
 def _add_render_flags(p: argparse.ArgumentParser):
     p.add_argument("--mode", choices=["sheet", "hero", "turnaround", "classic"], default="sheet")
-    p.add_argument("--preset", choices=["instant", "draft", "studio", "hero"], default="studio")
+    p.add_argument("--preset", choices=["raster", "instant", "draft", "studio", "hero"], default="studio")
     p.add_argument("--lighting", choices=["studio_soft", "studio_dark", "daylight", "rim_dramatic"], default="studio_soft")
     p.add_argument("--hdr", default=None, help="Optional Radiance .hdr environment map")
     p.add_argument("--camera", default=None, help="Camera azimuth,elevation in degrees (e.g. 38,26)")
@@ -2371,7 +2371,7 @@ def main():
     p_bl.add_argument("recipe", help="Path to .blender.json recipe")
     p_bl.add_argument("--out-dir", required=True)
     p_bl.add_argument("--stem", default="model")
-    p_bl.add_argument("--preset", choices=["draft", "studio", "hero"], default="studio")
+    p_bl.add_argument("--preset", choices=["raster", "instant", "draft", "studio", "hero"], default="studio")
     p_bl.add_argument("--lighting", choices=["studio_soft", "studio_dark", "daylight", "rim_dramatic"], default="studio_soft")
     p_bl.add_argument("--engine", choices=["cycles", "eevee", "workbench"], default="cycles")
     p_bl.add_argument("--hero-out", default=None)
@@ -2384,7 +2384,7 @@ def main():
     p_ex.add_argument("script", help="Path to .py script using bpy")
     p_ex.add_argument("--out-dir", required=True)
     p_ex.add_argument("--stem", default="bpy_model")
-    p_ex.add_argument("--preset", choices=["draft", "studio", "hero"], default="studio")
+    p_ex.add_argument("--preset", choices=["raster", "instant", "draft", "studio", "hero"], default="studio")
     p_ex.add_argument("--lighting", choices=["studio_soft", "studio_dark", "daylight", "rim_dramatic"], default="studio_soft")
     p_ex.add_argument("--engine", choices=["cycles", "eevee", "workbench"], default="cycles")
     p_ex.set_defaults(func=run_exec_bpy)
@@ -2415,6 +2415,22 @@ def main():
     p_an.add_argument("--keep-keyframes", default=None, help="Optional dir to save 4 keyframe PNGs")
     _add_render_flags(p_an)
     p_an.set_defaults(func=run_animate)
+
+    p_vw = sub.add_parser("view", help="Generate interactive Browser Studio HTML for any .glb or .blendit.py (static or animated)")
+    p_vw.add_argument("input", nargs="?", default=None, help="Optional .glb or .blendit.py file to embed")
+    p_vw.add_argument("--out", "-o", required=True, help="Output .html path")
+    p_vw.add_argument("--lighting", choices=["studio_soft", "studio_dark", "daylight", "sunset"], default="studio_soft")
+    p_vw.add_argument("--frames", type=int, default=1, help="Sampled frames for animated build(cad, t) scripts")
+    p_vw.add_argument("--duration", type=float, default=6.0, help="Playback duration in seconds")
+    p_vw.add_argument("--serve", action="store_true", help="Launch local HTTP server for browser preview")
+    p_vw.add_argument("--port", type=int, default=8765, help="Port for --serve")
+    def _run_view(a):
+        from blendit_viewer import build_viewer_html, serve_viewer
+        res = build_viewer_html(a.input, a.out, lighting=a.lighting, frames=a.frames, duration=a.duration)
+        print(json.dumps(res, indent=2))
+        if a.serve:
+            serve_viewer(Path(res["viewer_html"]), port=a.port)
+    p_vw.set_defaults(func=_run_view)
 
     p_rl = sub.add_parser("reel", help="Compose a multi-shot 1080p/4K H.264 showcase reel from a JSON storyboard")
     p_rl.add_argument("storyboard", help="Path to .reel.json storyboard")
