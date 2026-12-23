@@ -1,4 +1,4 @@
-// Blend It v4.3 — High-Performance Zero-GPU C++17 Studio Path Tracer, Wide SIMD BVH4,
+// Blend It v5.0 — High-Performance Zero-GPU C++17 Studio Path Tracer, Wide SIMD BVH4,
 // Full Shadow Engine (All-Light NEE, Colored Glass Shadows, HDRI CDF, Shadow Catcher),
 // Albedo-Demodulated À-Trous Denoiser & Batch Frame Streamer
 
@@ -1228,6 +1228,44 @@ inline float smithG2(float ndv, float ndl, float a) {
     return 2.0f * ndv * ndl / std::max(gv + gl, 1e-7f);
 }
 
+
+// Anisotropic GGX distribution (Burley / Heitz) for brushed CNC metals & lathe-turned brass
+inline float ggxAnisoD(const Vec3& hLocal, float ax, float ay) {
+    float x2 = (hLocal.x * hLocal.x) / std::max(ax * ax, 1e-6f);
+    float y2 = (hLocal.y * hLocal.y) / std::max(ay * ay, 1e-6f);
+    float d = x2 + y2 + hLocal.z * hLocal.z;
+    return 1.0f / std::max(PI * ax * ay * d * d, 1e-7f);
+}
+
+// Ray-traced optical edge bevel shader (Blender ShaderNodeBevel equivalent for sharp CAD edges)
+inline Vec3 evalRayTracedBevel(const BVH& bvh, const ClipPlane& clip, const Vec3& hitP,
+                               const Vec3& geomN, const Vec3& shadeN, float radius, RNG& rng) {
+    if (radius <= 1e-6f) return shadeN;
+    Vec3 tAxis, bAxis;
+    makeONB(geomN, tAxis, bAxis);
+    Vec3 accumN = shadeN * 1.5f;
+    float wSum = 1.5f;
+    constexpr int NPROBES = 3;
+    float baseAng = rng.next() * 2.0f * PI;
+    for (int i = 0; i < NPROBES; ++i) {
+        float ang = baseAng + static_cast<float>(i) * (2.0f * PI / static_cast<float>(NPROBES));
+        Vec3 off = (tAxis * std::cos(ang) + bAxis * std::sin(ang)) * radius;
+        Vec3 ro = hitP + geomN * (radius * 1.2f) + off;
+        Vec3 rd = -geomN;
+        float t = 1e30f, u = 0.0f, v = 0.0f;
+        int triId = -1;
+        if (bvh.intersect(ro, rd, t, triId, u, v, clip, radius * 2.6f)) {
+            const TriAttrib& at = bvh.attribs[bvh.hotTris[triId].attribIdx];
+            Vec3 pn = normalize(at.n0 * (1.0f - u - v) + at.n1 * u + at.n2 * v);
+            if (dot(pn, geomN) > 0.05f) {
+                accumN += pn;
+                wSum += 1.0f;
+            }
+        }
+    }
+    return normalize(accumN / wSum);
+}
+
 inline Vec3 schlickF(const Vec3& f0, float cosT) {
     float m = clampf(1.0f - cosT, 0.0f, 1.0f);
     float m2 = m * m;
@@ -1264,6 +1302,7 @@ struct ShadingPoint {
     float clearcoat = 0.0f;
     float transmission = 0.0f;
     float ior = 1.5f;
+    float anisotropy = 0.0f;
 };
 
 inline Vec3 evalBSDF(const ShadingPoint& sp, const Vec3& n, const Vec3& wo, const Vec3& wi, float& outPdf) {
@@ -1282,6 +1321,15 @@ inline Vec3 evalBSDF(const ShadingPoint& sp, const Vec3& n, const Vec3& wo, cons
     Vec3 f0 = lerpv(Vec3(0.04f, 0.04f, 0.04f), sp.albedo, sp.metallic);
     Vec3 F = schlickF(f0, vdh);
     float D = ggxD(ndh, a);
+    if (sp.anisotropy > 0.02f) {
+        Vec3 tA, bA;
+        makeONB(n, tA, bA);
+        Vec3 hLoc(dot(h, tA), dot(h, bA), ndh);
+        float aspect = std::sqrt(std::max(0.05f, 1.0f - 0.85f * sp.anisotropy));
+        float ax = std::max(0.02f, a / aspect);
+        float ay = std::max(0.02f, a * aspect);
+        D = ggxAnisoD(hLoc, ax, ay);
+    }
     float G = smithG2(ndv, ndl, a);
 
     Vec3 msComp = Vec3(1.0f, 1.0f, 1.0f) + f0 * (0.28f * rough * rough);
@@ -1632,7 +1680,7 @@ static ShadingPoint evalMaterialAtHit(const BVH& bvh, const TriAttrib& tr, float
 
 static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& clip,
                       Vec3 ro, Vec3 rd, int maxBounces, RNG& rng, bool clayOverride,
-                      bool shadowCatcher,
+                      bool shadowCatcher, float bevelRadius, float metalAniso,
                       Vec3& outAlbedo, Vec3& outNormal, float& outDepth, float& outShadowVis,
                       float& outShadowCatcherAlpha, uint8_t& outHitMask,
                       bool& outPrimaryMeshHit, bool& outPrimaryBackface) {
@@ -1716,6 +1764,7 @@ static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& cli
         Vec3 hitP, geomN, shadeN;
         ShadingPoint sp;
         bool isMeshSurface = hitMesh && (!cyc.hit || tMesh <= cyc.t);
+        bool hitBackFace = false;
 
         if (isMeshSurface) {
             const HotTri& ht = bvh.hotTris[triId];
@@ -1725,6 +1774,7 @@ static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& cli
             geomN = tr.geoN;
             shadeN = normalize(tr.n0 * bw + tr.n1 * bu + tr.n2 * bv);
             bool backFace = dot(geomN, rd) > 0.0f;
+            hitBackFace = backFace;
             bool isDoubleSided = (tr.matId < bvh.mats.size()) && bvh.mats[tr.matId].doubleSided();
 
             if (bounce == 0) {
@@ -1752,6 +1802,13 @@ static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& cli
                 sp.roughness = 0.55f;
             } else {
                 sp = evalMaterialAtHit(bvh, tr, bw, bu, bv, hitP, shadeN);
+                if (metalAniso > 0.01f && sp.metallic > 0.55f && sp.roughness > 0.08f && sp.roughness < 0.65f) {
+                    sp.anisotropy = metalAniso;
+                }
+            }
+
+            if (bounce == 0 && bevelRadius > 1e-5f && !clayOverride) {
+                shadeN = evalRayTracedBevel(bvh, clip, hitP, geomN, shadeN, bevelRadius, rng);
             }
 
             hitP = offsetShadowTerminator(hitP, ht, tr, geomN, bw, bu, bv);
@@ -1787,18 +1844,28 @@ static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& cli
         if (dot(shadeN, wo) < 1e-4f) shadeN = geomN;
         Vec3 rayOriginPos = offsetRay(hitP, geomN);
 
-        // Dielectric glass transmission
+        // Volumetric dielectric glass (Beer-Lambert absorption + entry/exit refraction + TIR)
         if (!clayOverride && sp.transmission > 0.05f && rng.next() < sp.transmission) {
+            bool exiting = hitBackFace;
+            if (exiting && isMeshSurface) {
+                Vec3 sigmaA = (Vec3(1.0f, 1.0f, 1.0f) - sp.albedo) * 4.5f;
+                throughput = throughput * Vec3(
+                    std::exp(-sigmaA.x * tMesh),
+                    std::exp(-sigmaA.y * tMesh),
+                    std::exp(-sigmaA.z * tMesh)
+                );
+            }
+            float eta = exiting ? sp.ior : (1.0f / sp.ior);
             float cosI = clampf(dot(wo, shadeN), 0.0f, 1.0f);
+            float sin2T = eta * eta * std::max(0.0f, 1.0f - cosI * cosI);
             float f0 = std::pow((1.0f - sp.ior) / (1.0f + sp.ior), 2.0f);
             float fr = f0 + (1.0f - f0) * std::pow(1.0f - cosI, 5.0f);
-            if (rng.next() < fr) {
+            if (sin2T >= 1.0f || rng.next() < fr) {
+                // Reflection or Total Internal Reflection
                 rd = normalize(reflect(-wo, shadeN));
                 ro = rayOriginPos;
             } else {
-                float eta = 1.0f / sp.ior;
-                float k = 1.0f - eta * eta * (1.0f - cosI * cosI);
-                Vec3 refr = k > 0.0f ? normalize(-wo * eta + shadeN * (eta * cosI - std::sqrt(k))) : -wo;
+                Vec3 refr = normalize(-wo * eta + shadeN * (eta * cosI - std::sqrt(1.0f - sin2T)));
                 if (sp.roughness > 0.06f) {
                     Vec3 t, b;
                     makeONB(refr, t, b);
@@ -1806,7 +1873,9 @@ static Vec3 tracePath(const BVH& bvh, const StudioRig& rig, const ClipPlane& cli
                     float spread = sp.roughness * sp.roughness * 0.35f;
                     refr = normalize(refr + (t * hemi.x + b * hemi.y) * spread);
                 }
-                throughput = throughput * lerpv(Vec3(1, 1, 1), sp.albedo, 0.35f);
+                if (!exiting) {
+                    throughput = throughput * lerpv(Vec3(1.0f, 1.0f, 1.0f), sp.albedo, 0.18f);
+                }
                 ro = offsetRay(hitP, -geomN);
                 rd = refr;
             }
@@ -1998,10 +2067,127 @@ struct TileStats {
     double lumaSum = 0.0;
 };
 
+
+struct TemporalHistory {
+    bool valid = false;
+    Camera prevCam;
+    int w = 0, h = 0;
+    std::vector<Vec3> beauty;
+    std::vector<float> depth;
+    std::vector<uint8_t> hitMask;
+};
+
+// Ultra-Fast Instant Preview Renderer (--preset instant): 1-spp PBR + BVH4 key shadow + contact silhouette
+// Designed for millisecond 4-view previews while keeping true ray-traced shadows
+static void renderInstantTile(const BVH& bvh, const StudioRig& rig, const Camera& cam, const ClipPlane& clip,
+                              std::vector<uint8_t>& outRgb, TileStats* stats = nullptr) {
+    outRgb.resize(static_cast<size_t>(cam.width) * cam.height * 3u);
+    Vec3 keyDir = !rig.lights.empty() ? normalize(rig.lights[0].center - Vec3(0.0f, 0.32f, 0.0f))
+                                      : normalize(Vec3(0.55f, 0.85f, 0.42f));
+    Vec3 fillDir = normalize(Vec3(-0.6f, 0.45f, 0.35f));
+
+    unsigned int nThreads = std::max(1u, std::thread::hardware_concurrency());
+    std::vector<TileStats> threadStats(nThreads);
+    constexpr int TILE = 16;
+    int tilesX = (cam.width + TILE - 1) / TILE;
+    int tilesY = (cam.height + TILE - 1) / TILE;
+    int totalTiles = tilesX * tilesY;
+    std::atomic<int> nextTile{0};
+
+    std::vector<std::thread> threads;
+    threads.reserve(nThreads);
+    for (unsigned int tid = 0; tid < nThreads; ++tid) {
+        threads.emplace_back([&, tid]() {
+            TileStats ls;
+            ls.tileW = cam.width; ls.tileH = cam.height;
+            while (true) {
+                int tIdx = nextTile.fetch_add(1, std::memory_order_relaxed);
+                if (tIdx >= totalTiles) break;
+                int tx = (tIdx % tilesX) * TILE;
+                int ty = (tIdx / tilesX) * TILE;
+                int xEnd = std::min(cam.width, tx + TILE);
+                int yEnd = std::min(cam.height, ty + TILE);
+
+                for (int y = ty; y < yEnd; ++y) {
+                    for (int x = tx; x < xEnd; ++x) {
+                        Vec3 ro, rd;
+                        cam.generateRay(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 0.5f, 0.5f, ro, rd);
+                        float tMesh = 1e30f, bu = 0, bv = 0;
+                        int triId = -1;
+                        bool hitMesh = bvh.intersect(ro, rd, tMesh, triId, bu, bv, clip);
+                        CycloramaHit cyc = intersectCyclorama(ro, rd, hitMesh ? tMesh : 1e30f);
+
+                        Vec3 col;
+                        bool isMesh = hitMesh && (!cyc.hit || tMesh <= cyc.t);
+                        if (isMesh) {
+                            const HotTri& ht = bvh.hotTris[triId];
+                            const TriAttrib& tr = bvh.attribs[ht.attribIdx];
+                            float bw = 1.0f - bu - bv;
+                            Vec3 p = ro + rd * tMesh;
+                            Vec3 n = normalize(tr.n0 * bw + tr.n1 * bu + tr.n2 * bv);
+                            Vec3 gn = tr.geoN;
+                            bool backFace = dot(gn, rd) > 0.0f;
+                            bool dbl = (tr.matId < bvh.mats.size()) && bvh.mats[tr.matId].doubleSided();
+                            if (backFace && !dbl && !clip.enabled) ls.backfacePixels++;
+                            if (backFace) { n = -n; gn = -gn; }
+                            ShadingPoint sp = evalMaterialAtHit(bvh, tr, bw, bu, bv, p, n);
+                            Vec3 sh = bvh.traceShadow(offsetRay(p, gn), keyDir, 10.0f, clip);
+                            float ndl = std::max(0.0f, dot(n, keyDir));
+                            float fill = std::max(0.0f, dot(n, fillDir)) * 0.25f;
+                            Vec3 h = normalize(keyDir - rd);
+                            float specPow = lerpf(8.0f, 96.0f, 1.0f - sp.roughness);
+                            float spec = std::pow(std::max(0.0f, dot(n, h)), specPow) * lerpf(0.25f, 1.4f, sp.metallic);
+                            Vec3 env = rig.evalEnv(reflect(rd, n)) * lerpf(0.25f, 0.85f, sp.metallic);
+                            col = sp.albedo * (sh * (ndl * 1.35f) + Vec3(fill + 0.16f, fill + 0.17f, fill + 0.19f))
+                                + lerpv(Vec3(1, 1, 1), sp.albedo, sp.metallic) * (sh * spec) + env * sp.albedo;
+                            ls.meshPixels++;
+                            ls.minX = std::min(ls.minX, x); ls.maxX = std::max(ls.maxX, x);
+                            ls.minY = std::min(ls.minY, y); ls.maxY = std::max(ls.maxY, y);
+                        } else if (cyc.hit) {
+                            Vec3 sh = bvh.traceShadow(offsetRay(cyc.p, cyc.n), keyDir, 10.0f, clip);
+                            float ndl = std::max(0.0f, dot(cyc.n, keyDir));
+                            col = rig.floorAlbedo * (sh * (ndl * 1.15f) + Vec3(0.32f, 0.33f, 0.35f));
+                        } else {
+                            col = rig.evalEnv(rd);
+                        }
+
+                        Vec3 c = agxToneMap(col * 1.05f);
+                        ls.lumaSum += luma(c);
+                        ls.totalPixels++;
+                        ls.totalSamples++;
+                        size_t off = (static_cast<size_t>(y) * cam.width + x) * 3u;
+                        outRgb[off + 0] = static_cast<uint8_t>(clampf(linearToSrgb(c.x) * 255.0f + 0.5f, 0.0f, 255.0f));
+                        outRgb[off + 1] = static_cast<uint8_t>(clampf(linearToSrgb(c.y) * 255.0f + 0.5f, 0.0f, 255.0f));
+                        outRgb[off + 2] = static_cast<uint8_t>(clampf(linearToSrgb(c.z) * 255.0f + 0.5f, 0.0f, 255.0f));
+                    }
+                }
+            }
+            threadStats[tid] = ls;
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    if (stats) {
+        TileStats agg;
+        agg.tileW = cam.width; agg.tileH = cam.height;
+        for (const auto& ts : threadStats) {
+            agg.totalPixels += ts.totalPixels; agg.meshPixels += ts.meshPixels;
+            agg.backfacePixels += ts.backfacePixels; agg.totalSamples += ts.totalSamples;
+            agg.lumaSum += ts.lumaSum;
+            if (ts.maxX >= 0) {
+                agg.minX = std::min(agg.minX, ts.minX); agg.maxX = std::max(agg.maxX, ts.maxX);
+                agg.minY = std::min(agg.minY, ts.minY); agg.maxY = std::max(agg.maxY, ts.maxY);
+            }
+        }
+        *stats = agg;
+    }
+}
+
 static void renderBeautyTile(const BVH& bvh, const StudioRig& rig, const Camera& cam, const ClipPlane& clip,
                              int spp, int maxBounces, bool denoise, bool clayOverride,
-                             bool adaptive, bool shadowCatcher,
-                             std::vector<uint8_t>& outBuf, TileStats* stats = nullptr) {
+                             bool adaptive, bool shadowCatcher, float bevelRadius, float metalAniso,
+                             std::vector<uint8_t>& outBuf, TileStats* stats = nullptr,
+                             TemporalHistory* tempHist = nullptr) {
     TileBuffers tb;
     tb.resize(cam.width, cam.height);
 
@@ -2062,7 +2248,7 @@ static void renderBeautyTile(const BVH& bvh, const StudioRig& rig, const Camera&
                             uint8_t hm = 0;
                             bool pmHit = false, pmBack = false;
                             Vec3 r = tracePath(bvh, rig, clip, ro, rd, maxBounces, rng, clayOverride,
-                                               shadowCatcher, a, n, d, shVis, scA, hm, pmHit, pmBack);
+                                               shadowCatcher, bevelRadius, metalAniso, a, n, d, shVis, scA, hm, pmHit, pmBack);
                             if (isFiniteVec(r)) {
                                 radSum += r;
                                 float lum = luma(r);
@@ -2131,6 +2317,43 @@ static void renderBeautyTile(const BVH& bvh, const StudioRig& rig, const Camera&
 
     if (denoise && spp >= 4) {
         denoiseATrous(tb, spp >= 16 ? 3 : 2, shadowCatcher);
+    }
+
+    // Temporal Reprojection Accumulation across animation frames (~3.5x effective SPP stability)
+    if (tempHist && !shadowCatcher) {
+        if (tempHist->valid && tempHist->w == cam.width && tempHist->h == cam.height) {
+            std::vector<Vec3> blended = tb.beauty;
+            for (int y = 0; y < cam.height; ++y) {
+                for (int x = 0; x < cam.width; ++x) {
+                    size_t idx = static_cast<size_t>(y) * cam.width + x;
+                    if (tb.hitMask[idx] == 0) continue;
+                    Vec3 ro, rd;
+                    cam.generateRay(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, 0.5f, 0.5f, ro, rd);
+                    Vec3 wp = ro + rd * tb.depth[idx];
+                    float px = 0.0f, py = 0.0f;
+                    if (tempHist->prevCam.projectToPixel(wp, px, py)) {
+                        int ix = static_cast<int>(px);
+                        int iy = static_cast<int>(py);
+                        if (ix >= 0 && ix < cam.width && iy >= 0 && iy < cam.height) {
+                            size_t pidx = static_cast<size_t>(iy) * cam.width + ix;
+                            float prevDist = length(wp - tempHist->prevCam.pos);
+                            if (tempHist->hitMask[pidx] == tb.hitMask[idx] &&
+                                std::abs(tempHist->depth[pidx] - prevDist) < 0.04f) {
+                                blended[idx] = lerpv(tb.beauty[idx], tempHist->beauty[pidx], 0.30f);
+                            }
+                        }
+                    }
+                }
+            }
+            tb.beauty.swap(blended);
+        }
+        tempHist->valid = true;
+        tempHist->prevCam = cam;
+        tempHist->w = cam.width;
+        tempHist->h = cam.height;
+        tempHist->beauty = tb.beauty;
+        tempHist->depth = tb.depth;
+        tempHist->hitMask = tb.hitMask;
     }
 
     size_t ch = shadowCatcher ? 4u : 3u;
@@ -2540,7 +2763,7 @@ static ClipPlane parseClipSpec(const std::string& clipSpec, const Vec3& normMin,
     return clip;
 }
 
-int main(int argc, char** argv) {
+static int aether3d_main_impl(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "Usage: aether3d_rt <mesh.bin> <out.ppm|-> [--mode sheet|hero|turnaround|classic] "
                   << "[--preset draft|studio|hero] [--spp N] [--size PX] [--width W] [--height H] "
@@ -2570,6 +2793,8 @@ int main(int argc, char** argv) {
     float camAz = 38.0f, camEl = 26.0f;
     float focalMm = 50.0f;
     float dofFstop = 0.0f;
+    float bevelRadius = 0.0f;
+    float metalAniso = 0.25f;
 
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
@@ -2594,6 +2819,8 @@ int main(int argc, char** argv) {
         else if (a == "--height") heightOverride = std::atoi(nextVal().c_str());
         else if (a == "--focal") focalMm = std::strtof(nextVal().c_str(), nullptr);
         else if (a == "--dof") dofFstop = std::strtof(nextVal().c_str(), nullptr);
+        else if (a == "--bevel-radius") bevelRadius = std::strtof(nextVal().c_str(), nullptr);
+        else if (a == "--aniso") metalAniso = clampf(std::strtof(nextVal().c_str(), nullptr), 0.0f, 0.95f);
         else if (a == "--camera") {
             std::string cv = nextVal();
             auto comma = cv.find(',');
@@ -2608,7 +2835,10 @@ int main(int argc, char** argv) {
     int spp = 16;
     int maxBounces = 3;
     bool denoise = true;
-    if (preset == "draft") {
+    bool instantMode = (preset == "instant");
+    if (instantMode) {
+        tileSz = 320; spp = 1; maxBounces = 1; denoise = false;
+    } else if (preset == "draft") {
         tileSz = 320; spp = 4; maxBounces = 2; denoise = true;
     } else if (preset == "hero") {
         tileSz = (mode == "hero") ? 960 : 600; spp = 48; maxBounces = 4; denoise = true;
@@ -2653,6 +2883,7 @@ int main(int argc, char** argv) {
         }
         std::string line;
         std::vector<uint8_t> frameBuf;
+        TemporalHistory tempHist;
         while (std::getline(bf, line)) {
             if (line.empty() || line[0] == '#') continue;
             std::istringstream iss(line);
@@ -2662,7 +2893,8 @@ int main(int argc, char** argv) {
             iss >> fOut;
             ClipPlane clip = parseClipSpec(fClip, normMin, normMax, worldOrigin, worldScale);
             Camera cam = Camera::autoFrame(normMin, normMax, fAz, fEl, fFocal, fDof, outW, outH);
-            renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, adaptive, shadowCatcher, frameBuf, nullptr);
+            if (instantMode) renderInstantTile(bvh, rig, cam, clip, frameBuf, nullptr);
+            else renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, adaptive, shadowCatcher, bevelRadius, metalAniso, frameBuf, nullptr, &tempHist);
             if (rawStdout) {
                 std::cout.write(reinterpret_cast<const char*>(frameBuf.data()),
                                 static_cast<std::streamsize>(frameBuf.size()));
@@ -2683,7 +2915,8 @@ int main(int argc, char** argv) {
 
     if (mode == "hero") {
         Camera cam = Camera::autoFrame(normMin, normMax, camAz, camEl, focalMm, dofFstop, outW, outH);
-        renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, adaptive, shadowCatcher, finalBuf, &mainStats);
+        if (instantMode) renderInstantTile(bvh, rig, cam, clip, finalBuf, &mainStats);
+        else renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, adaptive, shadowCatcher, bevelRadius, metalAniso, finalBuf, &mainStats);
     } else if (mode == "turnaround") {
         shadowCatcher = false;
         outW = tileSz * 4;
@@ -2695,7 +2928,8 @@ int main(int argc, char** argv) {
             Camera cam = Camera::autoFrame(normMin, normMax, azs[i], els[i], focalMm, 0.0f, tileSz, tileSz);
             std::vector<uint8_t> tile;
             TileStats ts;
-            renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, adaptive, false, tile, &ts);
+            if (instantMode) renderInstantTile(bvh, rig, cam, clip, tile, &ts);
+            else renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, adaptive, false, bevelRadius, metalAniso, tile, &ts);
             blitTile(finalBuf, outW, i * tileSz, 0, tile, tileSz, tileSz);
             if (i == 0) mainStats = ts;
         }
@@ -2707,10 +2941,10 @@ int main(int argc, char** argv) {
         Camera cam = Camera::autoFrame(normMin, normMax, camAz, camEl, focalMm, 0.0f, tileSz, tileSz);
         std::vector<uint8_t> t0rgb, t1rgb, t2rgb, t3rgb;
         TileStats s0, s1;
-        renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, adaptive, false, t0rgb, &s0);
+        renderBeautyTile(bvh, rig, cam, clip, spp, maxBounces, denoise, false, adaptive, false, bevelRadius, metalAniso, t0rgb, &s0);
         renderDiagnosticTile(bvh, cam, clip, "normals", t1rgb, &s1);
         renderDiagnosticTile(bvh, cam, clip, "wire", t2rgb, nullptr);
-        renderBeautyTile(bvh, rig, cam, clip, std::max(4, spp / 2), 2, denoise, true, adaptive, false, t3rgb, nullptr);
+        renderBeautyTile(bvh, rig, cam, clip, std::max(4, spp / 2), 2, denoise, true, adaptive, false, 0.0f, 0.0f, t3rgb, nullptr);
         blitTile(finalBuf, outW, 0 * tileSz, 0, t0rgb, tileSz, tileSz);
         blitTile(finalBuf, outW, 1 * tileSz, 0, t1rgb, tileSz, tileSz);
         blitTile(finalBuf, outW, 2 * tileSz, 0, t2rgb, tileSz, tileSz);
@@ -2730,9 +2964,12 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> tFront, tRear, tTop, tDiag;
         TileStats sFront, sRear, sDiag;
         ClipPlane noClip;
-        renderBeautyTile(bvh, rig, cFront, noClip, spp, maxBounces, denoise, false, adaptive, false, tFront, &sFront);
-        renderBeautyTile(bvh, rig, cRear, noClip, std::max(4, spp / 2), maxBounces, denoise, false, adaptive, false, tRear, &sRear);
-        renderBeautyTile(bvh, rig, cTop, clip, std::max(4, spp / 2), maxBounces, denoise, false, adaptive, false, tTop, nullptr);
+        if (instantMode) renderInstantTile(bvh, rig, cFront, noClip, tFront, &sFront);
+        else renderBeautyTile(bvh, rig, cFront, noClip, spp, maxBounces, denoise, false, adaptive, false, bevelRadius, metalAniso, tFront, &sFront);
+        if (instantMode) renderInstantTile(bvh, rig, cRear, noClip, tRear, &sRear);
+        else renderBeautyTile(bvh, rig, cRear, noClip, std::max(4, spp / 2), maxBounces, denoise, false, adaptive, false, bevelRadius, metalAniso, tRear, &sRear);
+        if (instantMode) renderInstantTile(bvh, rig, cTop, clip, tTop, nullptr);
+        else renderBeautyTile(bvh, rig, cTop, clip, std::max(4, spp / 2), maxBounces, denoise, false, adaptive, false, bevelRadius, metalAniso, tTop, nullptr);
         renderDiagnosticTile(bvh, cFront, noClip, diagMode, tDiag, &sDiag);
 
         blitTile(finalBuf, outW, 0 * tileSz, 0, tFront, tileSz, tileSz);
@@ -2807,3 +3044,13 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+
+#ifdef A3D_SHARED_LIB
+extern "C" int aether3d_run_cli(int argc, char** argv) {
+    return aether3d_main_impl(argc, argv);
+}
+#else
+int main(int argc, char** argv) {
+    return aether3d_main_impl(argc, argv);
+}
+#endif

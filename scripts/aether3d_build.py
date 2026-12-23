@@ -1148,6 +1148,8 @@ def render_pipeline(
     shadow_catcher: bool = False,
     keep_studio_lights: bool = False,
     no_adaptive: bool = False,
+    bevel_radius: float = 0.0,
+    aniso: float = 0.25,
 ) -> Dict[str, Any]:
     _require_deps()
     t0 = time.perf_counter()
@@ -1210,6 +1212,10 @@ def render_pipeline(
                 cmd += ["--keep-studio-lights"]
             if no_adaptive:
                 cmd += ["--no-adaptive"]
+            if bevel_radius > 0.0:
+                cmd += ["--bevel-radius", str(bevel_radius)]
+            if aniso != 0.25:
+                cmd += ["--aniso", str(aniso)]
             if metrics_file:
                 cmd += ["--metrics-out", metrics_file]
             res = subprocess.run(cmd, capture_output=True, text=True)
@@ -1523,6 +1529,7 @@ def run_cloth(args):
                 "--substeps", str(spec.get("substeps", 8)),
                 "--thickness", str(spec.get("thickness_m", 0.0025)),
                 "--self-collide", "1" if spec.get("self_collision", True) else "0",
+            "--subdiv", str(int(spec.get("subdiv", 0))),
             ]
             if "wind" in spec:
                 w = spec["wind"]
@@ -1722,7 +1729,7 @@ def run_doctor():
 
 def _add_render_flags(p: argparse.ArgumentParser):
     p.add_argument("--mode", choices=["sheet", "hero", "turnaround", "classic"], default="sheet")
-    p.add_argument("--preset", choices=["draft", "studio", "hero"], default="studio")
+    p.add_argument("--preset", choices=["instant", "draft", "studio", "hero"], default="studio")
     p.add_argument("--lighting", choices=["studio_soft", "studio_dark", "daylight", "rim_dramatic"], default="studio_soft")
     p.add_argument("--hdr", default=None, help="Optional Radiance .hdr environment map")
     p.add_argument("--camera", default=None, help="Camera azimuth,elevation in degrees (e.g. 38,26)")
@@ -1742,6 +1749,8 @@ def _add_render_flags(p: argparse.ArgumentParser):
     p.add_argument("--shadow-catcher", action="store_true", help="Render hero mode with transparent RGBA shadow-catcher floor")
     p.add_argument("--keep-studio-lights", action="store_true", help="Keep default studio softboxes active alongside --hdr")
     p.add_argument("--no-adaptive", action="store_true", help="Disable variance-guided adaptive sampling")
+    p.add_argument("--bevel-radius", type=float, default=0.0, help="Optical ray-traced CAD edge bevel radius (normalized, e.g. 0.004)")
+    p.add_argument("--aniso", type=float, default=0.25, help="Brushed metal GGX anisotropy [0..0.95]")
     p.add_argument("--fail-on-qa", action="store_true", help="Exit non-zero if any E_* QA gate fails")
 
 
@@ -2355,6 +2364,7 @@ def main():
         hero_out=a.hero_out, turnaround_out=a.turnaround_out, json_out=a.json_out,
         backend=a.backend, stem=a.stem, fail_on_qa=a.fail_on_qa,
         shadow_catcher=a.shadow_catcher, keep_studio_lights=a.keep_studio_lights, no_adaptive=a.no_adaptive,
+        bevel_radius=a.bevel_radius, aniso=a.aniso,
     ), indent=2)))
 
     p_bl = sub.add_parser("model-blender", help="Run declarative SubD/Modifier/GeoNodes/Physics Blender JSON recipe -> .glb + Cycles + QA")
