@@ -1099,6 +1099,30 @@ def _decorate_sheet(
     return canvas
 
 
+def _open_rt_image(path: str):
+    """Open P6 (RGB PPM) or P7 (RGBA PAM) written by aether3d_rt."""
+    with open(path, "rb") as f:
+        magic = f.readline().strip()
+        if magic == b"P7":
+            w = h = depth = 0
+            while True:
+                line = f.readline().strip()
+                if line == b"ENDHDR":
+                    break
+                parts = line.split()
+                if len(parts) >= 2:
+                    if parts[0] == b"WIDTH":
+                        w = int(parts[1])
+                    elif parts[0] == b"HEIGHT":
+                        h = int(parts[1])
+                    elif parts[0] == b"DEPTH":
+                        depth = int(parts[1])
+            raw = f.read(w * h * depth)
+            mode = "RGBA" if depth == 4 else "RGB"
+            return Image.frombytes(mode, (w, h), raw)
+    return Image.open(path).convert("RGB")
+
+
 def render_pipeline(
     input_path: str,
     out_png: str,
@@ -1121,6 +1145,9 @@ def render_pipeline(
     backend: str = "cpp",
     stem: Optional[str] = None,
     fail_on_qa: bool = False,
+    shadow_catcher: bool = False,
+    keep_studio_lights: bool = False,
+    no_adaptive: bool = False,
 ) -> Dict[str, Any]:
     _require_deps()
     t0 = time.perf_counter()
@@ -1173,6 +1200,16 @@ def render_pipeline(
                 cmd += ["--spp", str(spp)]
             if size is not None:
                 cmd += ["--size", str(size)]
+            if width is not None:
+                cmd += ["--width", str(width)]
+            if height is not None:
+                cmd += ["--height", str(height)]
+            if shadow_catcher and r_mode == "hero":
+                cmd += ["--shadow-catcher"]
+            if keep_studio_lights:
+                cmd += ["--keep-studio-lights"]
+            if no_adaptive:
+                cmd += ["--no-adaptive"]
             if metrics_file:
                 cmd += ["--metrics-out", metrics_file]
             res = subprocess.run(cmd, capture_output=True, text=True)
@@ -1207,8 +1244,11 @@ def render_pipeline(
         qa["backend_used"] = "blender" if (use_blender and mode == "hero") else "cpp"
 
         if not (use_blender and mode == "hero"):
-            raw = Image.open(ppm).convert("RGB")
-            final_img = _decorate_sheet(raw, mode, stem_label, qa, clip_plane, total_ms)
+            raw = _open_rt_image(ppm)
+            if mode == "hero" and shadow_catcher:
+                final_img = raw
+            else:
+                final_img = _decorate_sheet(raw.convert("RGB"), mode, stem_label, qa, clip_plane, total_ms)
             os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
             final_img.save(out_png)
 
@@ -1229,7 +1269,7 @@ def render_pipeline(
             else:
                 h_ppm = os.path.join(td, "hero.ppm")
                 run_cpp(h_ppm, "hero", preset)
-                Image.open(h_ppm).convert("RGB").save(hero_out)
+                _open_rt_image(h_ppm).save(hero_out)
 
         if turnaround_out:
             os.makedirs(os.path.dirname(os.path.abspath(turnaround_out)), exist_ok=True)
@@ -1699,6 +1739,9 @@ def _add_render_flags(p: argparse.ArgumentParser):
     p.add_argument("--json-out", default=None, help="Write Spatial Truth & QA JSON report")
     p.add_argument("--backend", choices=["auto", "cpp", "blender"], default="cpp")
     p.add_argument("--engine", choices=["cycles", "eevee", "workbench"], default="cycles")
+    p.add_argument("--shadow-catcher", action="store_true", help="Render hero mode with transparent RGBA shadow-catcher floor")
+    p.add_argument("--keep-studio-lights", action="store_true", help="Keep default studio softboxes active alongside --hdr")
+    p.add_argument("--no-adaptive", action="store_true", help="Disable variance-guided adaptive sampling")
     p.add_argument("--fail-on-qa", action="store_true", help="Exit non-zero if any E_* QA gate fails")
 
 
@@ -1938,7 +1981,82 @@ def _render_shot_clip(
             cloth_spec = json.load(cf)
 
     t0_all = time.perf_counter()
-    for i in range(n_frames):
+    is_static_geom = (not is_cloth) and (not (is_py and takes_t))
+    used_batch_pipe = False
+    raw_mp4 = os.path.join(tmp_root, "raw_shot.mp4") if (title or badge) else out_mp4
+
+    vfilters: List[str] = []
+    out_fps = fps
+    if interp_fps and interp_fps > fps:
+        vfilters.append(f"minterpolate=fps={interp_fps}:mi_mode=blend")
+        out_fps = interp_fps
+    if upscale:
+        uw, uh = (int(v) for v in upscale.lower().split("x", 1))
+        vfilters.append(f"scale={uw}:{uh}:flags=lanczos")
+        vfilters.append("unsharp=5:5:0.45:3:3:0.0")
+    vfilters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+
+    if is_static_geom and not keep_keyframes:
+        # Fast path: build A3DM & BVH4 ONCE, stream raw RGB24 directly into ffmpeg (zero per-frame Python/PNG overhead)
+        scene_static, _ = load_scene_input(static_glb)
+        mbin_static = os.path.join(tmp_root, "static_anim.a3dm")
+        write_a3dm_v2(scene_static, mbin_static)
+        rt_bin = ensure_raytracer()
+        tile_sz = size if size is not None else (320 if preset == "draft" else (960 if preset == "hero" else 640))
+        fw = width if width is not None else tile_sz
+        fh = height if height is not None else tile_sz
+        batch_txt = os.path.join(tmp_root, "batch_frames.txt")
+        with open(batch_txt, "w", encoding="utf-8") as bf:
+            for i in range(n_frames):
+                u = i / float(n_frames - 1)
+                az = az_start + (az_end - az_start) * u
+                el = el_start + (el_end - el_start) * u
+                focal = focal_start + (focal_end - focal_start) * u
+                clip_str = clip_plane or "-"
+                if clip_axis:
+                    if u < clip_t0:
+                        clip_val = clip_start
+                    elif u > clip_t1:
+                        clip_val = clip_end
+                    else:
+                        cu = (u - clip_t0) / max(1e-6, clip_t1 - clip_t0)
+                        cu = cu * cu * (3.0 - 2.0 * cu)
+                        clip_val = clip_start + (clip_end - clip_start) * cu
+                    clip_str = f"{clip_axis}={clip_val:.5f}"
+                bf.write(f"{az:.4f} {el:.4f} {focal:.4f} {dof:.4f} {clip_str} -\n")
+
+        rt_cmd = [
+            rt_bin, mbin_static, "-",
+            "--mode", "hero", "--preset", preset, "--lighting", lighting,
+            "--width", str(fw), "--height", str(fh),
+            "--batch-frames", batch_txt, "--raw-stdout",
+        ]
+        if hdr:
+            rt_cmd += ["--hdr", hdr]
+        if spp is not None:
+            rt_cmd += ["--spp", str(spp)]
+
+        ff_cmd = [
+            ffmpeg_bin, "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{fw}x{fh}", "-r", str(fps), "-i", "pipe:0",
+            "-vf", ",".join(vfilters), "-r", str(out_fps),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
+            "-movflags", "+faststart", raw_mp4,
+        ]
+        p_rt = subprocess.Popen(rt_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p_ff = subprocess.Popen(ff_cmd, stdin=p_rt.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert p_rt.stdout is not None
+        p_rt.stdout.close()
+        _, ff_err = p_ff.communicate()
+        _, rt_err = p_rt.communicate()
+        if p_rt.returncode != 0:
+            raise RuntimeError(f"aether3d_rt batch stream failed: {rt_err.decode('utf-8', 'ignore')[-600:]}")
+        if p_ff.returncode != 0:
+            raise RuntimeError(f"ffmpeg stream encoding failed: {ff_err.decode('utf-8', 'ignore')[-600:]}")
+        used_batch_pipe = True
+
+    if not used_batch_pipe:
+      for i in range(n_frames):
         u = i / float(n_frames - 1)
         t_sim = (1.0 - u) if reverse else u
         az = az_start + (az_end - az_start) * u
@@ -1984,30 +2102,18 @@ def _render_shot_clip(
             backend="cpp", fail_on_qa=False,
         )
 
-    # Build ffmpeg filter graph (optional optical-flow interpolation + Lanczos upscale + unsharp)
-    vfilters: List[str] = []
-    out_fps = fps
-    if interp_fps and interp_fps > fps:
-        vfilters.append(f"minterpolate=fps={interp_fps}:mi_mode=blend")
-        out_fps = interp_fps
-    if upscale:
-        uw, uh = (int(v) for v in upscale.lower().split("x", 1))
-        vfilters.append(f"scale={uw}:{uh}:flags=lanczos")
-        vfilters.append("unsharp=5:5:0.45:3:3:0.0")
-    vfilters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
-
-    raw_mp4 = os.path.join(tmp_root, "raw_shot.mp4") if (title or badge) else out_mp4
-    cmd = [
-        ffmpeg_bin, "-y", "-framerate", str(fps),
-        "-i", os.path.join(frames_dir, "frame_%04d.png"),
-        "-vf", ",".join(vfilters),
-        "-r", str(out_fps),
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
-        "-movflags", "+faststart", raw_mp4,
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"ffmpeg encoding failed: {res.stderr[-600:]}")
+    if not used_batch_pipe:
+        cmd = [
+            ffmpeg_bin, "-y", "-framerate", str(fps),
+            "-i", os.path.join(frames_dir, "frame_%04d.png"),
+            "-vf", ",".join(vfilters),
+            "-r", str(out_fps),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
+            "-movflags", "+faststart", raw_mp4,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg encoding failed: {res.stderr[-600:]}")
 
     # Optional crisp Pillow lower-third overlay composited as transparent PNG via ffmpeg
     if title or badge:
@@ -2248,6 +2354,7 @@ def main():
         clip_plane=a.clip_plane, diag_mode=a.diag_mode, spp=a.spp, size=a.size, width=a.width, height=a.height,
         hero_out=a.hero_out, turnaround_out=a.turnaround_out, json_out=a.json_out,
         backend=a.backend, stem=a.stem, fail_on_qa=a.fail_on_qa,
+        shadow_catcher=a.shadow_catcher, keep_studio_lights=a.keep_studio_lights, no_adaptive=a.no_adaptive,
     ), indent=2)))
 
     p_bl = sub.add_parser("model-blender", help="Run declarative SubD/Modifier/GeoNodes/Physics Blender JSON recipe -> .glb + Cycles + QA")
